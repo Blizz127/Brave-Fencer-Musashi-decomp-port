@@ -44,7 +44,7 @@ typedef struct {
     const uint8_t *data;
     size_t bytes;
     unsigned key, group;
-    int menu_sequences, integer_centers;
+    int menu_sequences, integer_centers, keep_direct_notes;
     BfmPalaceBank *common, *scene, *score;
     uint8_t volume[256], pitch[256];
 } Sources;
@@ -101,7 +101,7 @@ typedef struct {
 struct BfmBedroomEffects {
     Clip clips[CLEFT_CLIPS];
     Playback playing[VOICES];
-    int replace_matching, menu_sequences, shaft, lake;
+    int replace_matching, menu_sequences, shaft, lake, switchback;
     unsigned sound_phase;
     unsigned terrain_aliases;
 };
@@ -460,7 +460,7 @@ static int prepare(const Sources *s, unsigned command, Clip *clip)
         if (!d[11]) break;
         address += sizeof d;
     }
-    if (command == BFM_MINE_LAKE_SHOAL || clip->coalesce_pending ||
+    if (s->keep_direct_notes || command == BFM_MINE_LAKE_SHOAL || clip->coalesce_pending ||
         command == BFM_MINE_POLE_SOUND || command == BFM_WOODS_CHARGE_SOUND || command == SHRINE_APPEAR ||
         command == BFM_EARTH_SCROLL_RINGS_SOUND || transition_key_off_target(command)) {
         if (command == BFM_WOODS_CHARGE_SOUND) {
@@ -893,6 +893,16 @@ static int prepare_valley_field(Sources *s, const ForestPlayerArchive *player, B
 
 static int prepare_mine_loop(const Sources *s, unsigned cue, Clip *clip);
 
+/* The collapse uses the same two common notes and protected tumble phrase
+ * in both rooms. Keep the direct notes live for the final impact fade. */
+static int prepare_mine_collapse(const Sources *s, Clip clips[3])
+{
+    clips[0].coalesce_pending = clips[1].coalesce_pending = 1;
+    return prepare(s, BFM_MINE_LAKE_FALL_SOUND, &clips[0]) &&
+           prepare(s, BFM_MINE_LAKE_BOUNCE_SOUND, &clips[1]) &&
+           prepare_sequence(s, BFM_MINE_LAKE_TUMBLE_SOUND, &clips[2]);
+}
+
 static int prepare_mine_lake(Sources *s, BfmBedroomEffects *e)
 {
     const unsigned surface[] = {0x406, 0x407, 0x408, 0x409, 0x41e, 0x42f};
@@ -905,11 +915,7 @@ static int prepare_mine_lake(Sources *s, BfmBedroomEffects *e)
         if (!prepare(s, surface[i], clip)) return 0;
     }
     size_t slot = 2 + sizeof surface / sizeof *surface;
-    Clip *fall = &e->clips[slot], *bounce = &e->clips[slot+1];
-    fall->coalesce_pending = bounce->coalesce_pending = 1;
-    if (!prepare(s, BFM_MINE_LAKE_FALL_SOUND, fall) ||
-        !prepare(s, BFM_MINE_LAKE_BOUNCE_SOUND, bounce) ||
-        !prepare_sequence(s, BFM_MINE_LAKE_TUMBLE_SOUND, &e->clips[slot+2])) return 0;
+    if (!prepare_mine_collapse(s, &e->clips[slot])) return 0;
     slot += 3;
     /* Both room effects and the common reward use the cached integer center. */
     s->integer_centers = 1;
@@ -954,10 +960,14 @@ static BfmBedroomEffects *forest_field_effects(const MusashiDiscMedia *disc, uns
         } else if (room == 0x302b) {
             valid = prepare_valley_field(&s, &player, effects);
         } else if (room == 0x3044) {
+            effects->switchback = 1;
+            /* The collapse fade reaches existing guard and hurt notes too. */
+            s.keep_direct_notes = 1;
             s.common = bfm_archive_sound_bank_load(disc, "MAIN.CD", 2);
             valid = s.common && prepare(&s, BFM_WOODS_HURT_SOUND, &effects->clips[0]) &&
                     prepare(&s, BFM_WOODS_GUARD_SOUND, &effects->clips[1]) &&
-                    prepare_mine_loop(&s, BFM_MINE_WHEEL_LOOP, &effects->clips[2]);
+                    prepare_mine_loop(&s, BFM_MINE_WHEEL_LOOP, &effects->clips[2]) &&
+                    prepare_mine_collapse(&s, &effects->clips[3]);
             effects->replace_matching = 1;
         } else if (room == 0x3046) {
             effects->lake = 1;
@@ -1291,7 +1301,7 @@ static void start_lake_shoal(BfmBedroomEffects *e, unsigned value)
 
 /* Fade only the field effects already allocated at the final impact. The
  * common tumble sequence protects its group and all subsequently keyed notes. */
-static void fade_lake_effects(BfmBedroomEffects *e)
+static void fade_mine_effects(BfmBedroomEffects *e)
 {
     for (unsigned i = 0; i < VOICES; ++i) {
         Playback *p = &e->playing[i];
@@ -1301,7 +1311,7 @@ static void fade_lake_effects(BfmBedroomEffects *e)
             continue;
         }
         if (!p->clip->tone) continue;
-        if (p->clip->id == BFM_MINE_LAKE_CURRENT) {
+        if (p->clip->id == BFM_MINE_LAKE_CURRENT || p->clip->id == BFM_MINE_WHEEL_LOOP) {
             if (p->wheel_slot && !p->group_fade) p->group_fade = 32767;
         } else {
             for (unsigned j = 0; j < p->clip->tone->count; ++j) {
@@ -1315,7 +1325,7 @@ static void fade_lake_effects(BfmBedroomEffects *e)
     }
 }
 
-static void advance_lake_fade(Playback *p)
+static void advance_mine_fade(Playback *p)
 {
     if (!p->clip) return;
     enum { step = 544 };
@@ -1374,14 +1384,15 @@ void bfm_bedroom_effects_stop(BfmBedroomEffects *effects)
 void bfm_bedroom_effects_start(BfmBedroomEffects *e, unsigned command)
 {
     if (!e || !command) return;
-    if (e->lake) {
+    if (e->lake || e->switchback) {
         if (command == BFM_MINE_LAKE_FADE_EFFECTS) {
-            fade_lake_effects(e);
+            fade_mine_effects(e);
             return;
         }
-        /* Clearing the arrangement mask affects future starts of score 0x134.
-         * The lake uses score 0x145 and has no arrangement tracks to change. */
+        /* This score arrangement control does not alter the effects mix. */
         if (command == BFM_MINE_LAKE_CLEAR_ARRANGEMENT) return;
+    }
+    if (e->lake) {
         unsigned cue = command & 0xfffu, value = command >> 16;
         if (command == (0x10000u | BFM_MINE_LAKE_CURRENT)) {
             play_mine_loop(e, &e->clips[1], 0, 1, 0);
@@ -1508,6 +1519,7 @@ static void mix_block(BfmBedroomEffects *e, int16_t *stereo, size_t frames)
                 if (!next_frame(table, notes, count, &p->resampler, &value)) break;
                 mix_sample(stereo+2*i,value);
             }
+            if (e->switchback && p->clip->retrigger_frames) p->frame += frames;
             if (p->resampler.done) p->clip = NULL;
         } else {
             size_t left = p->clip->frames-p->frame;
@@ -1540,7 +1552,7 @@ static void advance_menu_gain(Playback *p)
 void bfm_bedroom_effects_mix(BfmBedroomEffects *e, int16_t *stereo, size_t frames)
 {
     if (!e || !stereo) return;
-    if (!e->lake && !e->shaft && !e->menu_sequences && e->clips[2].id != BFM_MINE_WHEEL_LOOP) {
+    if (!e->lake && !e->shaft && !e->menu_sequences && !e->switchback) {
         mix_block(e, stereo, frames);
         return;
     }
@@ -1559,7 +1571,7 @@ void bfm_bedroom_effects_mix(BfmBedroomEffects *e, int16_t *stereo, size_t frame
                 e->playing[i].fan_pending = 0;
                 advance_menu_gain(&e->playing[i]);
                 step_wheel_level(&e->playing[i]);
-                if (e->lake) advance_lake_fade(&e->playing[i]);
+                if (e->lake || e->switchback) advance_mine_fade(&e->playing[i]);
             }
         }
     }

@@ -182,6 +182,25 @@ static int reopen_mine_effects(BfmBedroom *room, uint16_t mounted)
     return 1;
 }
 
+static int queue_switchback_sounds(BfmBedroom *room, const BfmRetryScreen *retry)
+{
+    unsigned body[2], wheels[3];
+    unsigned body_count = retry && bfm_village_arrival_room(room->village) == 0x3044
+        ? bfm_retry_screen_body_commands(retry, body) : 0;
+    unsigned wheel_count = bfm_village_arrival_take_wheel_sounds(room->village, wheels);
+    unsigned hit = bfm_village_arrival_take_mine_hit_sound(room->village);
+    if (room->mine_effects_closed_in || !(body_count || wheel_count || hit)) return 1;
+    if (!room->switchback_effects) room->switchback_effects = bfm_switchback_effects_load(room->disc);
+    if (!room->switchback_effects) return 0;
+    /* The player issues body commands before the wheel actors run. */
+    for (unsigned i = 0; i < body_count; ++i)
+        queue_mounted_effect(room, room->switchback_effects, BFM_ROOM_MINE_BANK, body[i]);
+    for (unsigned i = 0; i < wheel_count; ++i)
+        queue_mounted_effect(room, room->switchback_effects, BFM_ROOM_MINE_BANK, wheels[i]);
+    queue_mounted_effect(room, room->switchback_effects, BFM_ROOM_MINE_BANK, hit);
+    return 1;
+}
+
 static int queue_mine_lake_sounds(BfmBedroom *room)
 {
     unsigned events[BFM_MINE_LAKE_SOUNDS];
@@ -1195,7 +1214,7 @@ static int woods_retry_step(BfmBedroom *room, BfmRetryScreen *retry, BfmFieldInp
     if (bfm_retry_screen_choose_step(retry, held, pressed, direction, cancel || reveal, accept) < 0)
         return 0;
     if (!bfm_village_arrival_step_retry_world(room->village, room->run, field) ||
-        !queue_mine_lake_sounds(room)) return 0;
+        !queue_switchback_sounds(room, retry) || !queue_mine_lake_sounds(room)) return 0;
     if (before == BFM_FOREST_VOICE_PENDING && bfm_forest_voice_status(voice) == BFM_FOREST_VOICE_PLAYING)
         room->voice_ready_field = 2 * room->update;
     if (bfm_retry_screen_choice_changed(retry))
@@ -1329,7 +1348,9 @@ static int village_step(BfmBedroom *room, int confirm_edge, int reveal_edge, int
     }
     if (!queue_mine_lake_sounds(room)) return 0;
     if (!bfm_village_arrival_begin_retry(room->village, room->run)) return 0;
-    if (current_field_retry(room)) {
+    BfmRetryScreen *retry = current_field_retry(room);
+    if (!queue_switchback_sounds(room, retry)) return 0;
+    if (retry) {
         bfm_forest_message_free(room->message);
         room->message = NULL;
         ForestVoice *voice = current_voice(room);
@@ -1353,16 +1374,6 @@ static int village_step(BfmBedroom *room, int confirm_edge, int reveal_edge, int
         if (!room->mine_effects) room->mine_effects = bfm_mine_pole_sound_load(room->disc);
         if (!room->mine_effects) return 0;
         queue_mounted_effect(room, room->mine_effects, BFM_ROOM_MINE_BANK, BFM_MINE_POLE_SOUND);
-    }
-    unsigned hit_sound = bfm_village_arrival_take_mine_hit_sound(room->village);
-    unsigned wheel_events[3];
-    unsigned wheel_count = bfm_village_arrival_take_wheel_sounds(room->village, wheel_events);
-    if (hit_sound || wheel_count) {
-        if (!room->switchback_effects) room->switchback_effects = bfm_switchback_effects_load(room->disc);
-        if (!room->switchback_effects) return 0;
-        for (unsigned i = 0; i < wheel_count; ++i)
-            queue_mounted_effect(room, room->switchback_effects, BFM_ROOM_MINE_BANK, wheel_events[i]);
-        queue_mounted_effect(room, room->switchback_effects, BFM_ROOM_MINE_BANK, hit_sound);
     }
     unsigned shaft_events[BFM_MINE_SHAFT_SOUNDS];
     unsigned shaft_count = bfm_village_arrival_take_shaft_sounds(room->village, shaft_events);
