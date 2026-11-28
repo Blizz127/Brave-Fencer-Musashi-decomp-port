@@ -480,8 +480,9 @@ BfmForestScore *bfm_archive_score_load(const MusashiDiscMedia *disc, unsigned ra
         score->orchestra.family = TWINPEAK_SCORE;
     if (!strcmp(archive, "SC03.CD") && member == 0) score->orchestra.family = VILLAGE_SCORE;
     if (!strcmp(archive, "SC03.CD") && member == 43 && track == 0) score->orchestra.family = HELLS_VALLEY_SCORE;
-    /* Both the shrine and the illness-era village use fine offsets from the instrument bank. */
-    if (!strcmp(archive, "SC03.CD") && (member == 45 || (member == 51 && track == 0)))
+    /* These scores use fine pitch offsets from their instrument banks. */
+    if (!strcmp(archive, "SC03.CD") &&
+        (member == 45 || ((member == 51 || member == 122) && track == 0)))
         score->orchestra.family = FINE_PITCH_SCORE;
     if (!strcmp(archive, "SC03.CD") && member == 72 && track == 0) score->orchestra.family = JON_RETURN_SCORE;
     if ((!strcmp(archive, "SC03.CD") && member == 9) ||

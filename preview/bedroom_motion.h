@@ -120,6 +120,9 @@ int bfm_bedroom_motion_step_field(BfmBedroomMotion *motion, BfmBedroomAction act
  * An already-stepped ordinary field only advances a newly selected face. */
 int bfm_bedroom_motion_external_face(BfmBedroomMotion *motion, unsigned slot,
                                      int already_stepped, BfmBedroomPose *frame);
+/* Hurt entry submits the outgoing face before selecting the next program.
+ * The hurt body is supplied separately by the receiver. */
+int bfm_bedroom_motion_start_hurt_face(BfmBedroomMotion *motion, unsigned slot, BfmBedroomPose *frame);
 int bfm_bedroom_motion_face(const BfmBedroomMotion *motion, uint16_t tiles[512][1024]);
 int bfm_bedroom_orb_palette(const BfmBedroomMotion *motion, uint32_t table, unsigned orb, uint16_t tiles[512][1024]);
 int bfm_field_blade_palette(const BfmBedroomMotion *motion, uint32_t normal_table, unsigned orb,

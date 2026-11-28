@@ -13,6 +13,8 @@
 #include "village_illness_mine_gate.h"
 #include "village_mine_props.h"
 #include "village_mine_pit.h"
+#include "village_mine_3047_orbits.h"
+#include "village_misteria_chest.h"
 #include "village_mine_lake_fields.h"
 #include "village_mine_shaft_gates.h"
 #include "village_mine_decks.h"
@@ -73,8 +75,16 @@ struct BfmVillageMotion {
     const BfmVillageMineProps *mine_props;
     unsigned mine_props_tick;
     BfmVillageMineWheels *mine_wheels;
+    BfmMine3047Orbits *mine_orbits;
+    const BfmMisteriaChest *orbit_chest;
+    struct {
+        int16_t point[3], previous_foot[3], hurt_point[3];
+        unsigned masked, was_tired, revealed, hurt;
+    } orbit_target;
+    unsigned orbit_view_prepared, orbit_camera_yaw;
+    BfmChargeDirection orbit_landing_pad;
     BfmVillageMineShaftGates shaft_gates;
-    int shaft_lake_open;
+    int shaft_lake_open, lake_garden_open;
     const BfmVillageMineLakeFields *lake_fields;
     unsigned lake_field_tick;
     unsigned lake_step_foot, lake_ground_sound;
@@ -112,6 +122,7 @@ struct BfmVillageMotion {
         int hurt_fall;
         int32_t side_q16, vertical_q16;
         int inherited_velocity;
+        unsigned camera_offset;
         unsigned neutral, phase_tick;
         enum BfmForestJumpPhase phase;
     } jump;
@@ -286,7 +297,8 @@ static int load_field(BfmVillageMotion *m, const uint8_t *room)
                                           m->resident.data,m->resident.bytes,m->room);
     int run_brake = m->room == UINT32_C(0x80186620) || m->room == UINT32_C(0x80190780) ||
                     m->room == UINT32_C(0x8018615c) || m->room == UINT32_C(0x80184870) ||
-                    m->room == UINT32_C(0x80181f28) || m->room == UINT32_C(0x80185a50);
+                    m->room == UINT32_C(0x80181f28) || m->room == UINT32_C(0x80185a50) ||
+                    m->room == UINT32_C(0x80188ba8);
     unsigned slot = run_brake ? RUN_BRAKE_SLOT : 5;
     const uint8_t *bank = at(&m->resident,read32(room+0x4c),(slot+1)*4);
     if (!m->ground || !m->ordinary || !bank) return 0;
@@ -392,6 +404,50 @@ static int lake_current_at_rest(BfmVillageMotion *m)
     return hit == BFM_VILLAGE_GROUND_FOOTING;
 }
 
+static int lake_or_garden(const BfmVillageMotion *m)
+{
+    return m->woods_route.room == 0x3046 || m->woods_route.room == 0x3047;
+}
+
+static int mine_has_platforms(const BfmVillageMotion *m)
+{
+    return m->mine_wheels || m->mine_fan || m->mine_orbits;
+}
+
+static BfmMineBasketContact mine_platform_probe(const BfmVillageMotion *m,
+    const int16_t previous[3], const int16_t candidate[3], int *rider, int16_t foot[3])
+{
+    if (m->mine_orbits) {
+        int held = *rider;
+        if (held < BFM_MINE_3047_PLATFORMS) {
+            BfmMineBasketContact hit = bfm_mine_3047_orbits_probe(m->mine_orbits,
+                previous, candidate, m->mine_action_foot, rider, foot);
+            if (held >= 0 || hit != BFM_MINE_BASKET_MISS) return hit;
+        }
+        *rider = -1;
+        memmove(foot, candidate, 3 * sizeof *foot);
+        for (int part = 0; part < 2; ++part) {
+            int slot = BFM_MINE_3047_PLATFORMS + part;
+            const BfmForestGuardBox *box;
+            const BfmForestTransform *root;
+            if ((held >= 0 && held != slot) ||
+                !bfm_misteria_chest_shape(m->orbit_chest, part, &box, &root) ||
+                candidate[1] > root->translation[1]) continue;
+            BfmMineBasketContact hit = bfm_mine_basket_probe(box, root, previous, candidate,
+                held == slot ? m->mine_action_foot : NULL, foot);
+            if (hit == BFM_MINE_BASKET_MISS) continue;
+            if (hit != BFM_MINE_BASKET_TOUCH) *rider = slot;
+            return hit;
+        }
+        return BFM_MINE_BASKET_MISS;
+    }
+    if (m->mine_fan)
+        return bfm_mine_shaft_fan_probe(m->mine_fan, previous, candidate,
+                                        m->mine_action_foot, rider, foot);
+    return bfm_village_mine_decks_probe(m->mine_wheels, previous, candidate,
+                                         m->mine_action_foot, rider, foot);
+}
+
 static int mine_has_pits(const BfmVillageMotion *m)
 {
     return m->woods_route.room == 0x3044 || m->woods_route.room == 0x3046;
@@ -446,8 +502,8 @@ static int displace(BfmVillageMotion *m, const uint32_t velocity[3], int require
                     short_probe, m->player.root.xyz, candidate.xyz, &hinge_rider, &hinge_floor);
             }
         }
-        /* The shaft rotor carries the raw foot after the player publishes the body. */
-        const int16_t *previous_foot = m->mine_fan ? m->mine_action_foot : m->player.root.xyz;
+        /* Both rotating platforms carry the raw foot after body publication. */
+        const int16_t *previous_foot = (m->mine_fan || m->mine_orbits) ? m->mine_action_foot : m->player.root.xyz;
         if (m->mine_fan) {
             int side_hit = bfm_mine_shaft_fan_body(m->mine_fan, (int)m->rider - 1,
                 previous_foot, candidate.xyz, m->shaft_tick, m->airborne);
@@ -469,10 +525,15 @@ static int displace(BfmVillageMotion *m, const uint32_t velocity[3], int require
                 m->speed = m->jump.side_q16 = m->jump.vertical_q16 = 0;
             }
         }
+        if (m->orbit_chest) {
+            int retained = (int)m->rider - 1 - BFM_MINE_3047_PLATFORMS;
+            bfm_misteria_chest_body_except(m->orbit_chest, previous_foot, candidate.xyz,
+                                           m->lake_field_tick, m->airborne, retained >= 0 ? retained : -1);
+        }
         BfmMineBasketContact deck_contact = BFM_MINE_BASKET_MISS;
         int16_t deck_foot[3];
         int deck_stationary = 0;
-        if ((m->mine_wheels || m->mine_fan) && (!m->airborne || (int32_t)velocity[1] > 0)) {
+        if (mine_has_platforms(m) && (!m->airborne || (int32_t)velocity[1] > 0)) {
             int rider = (int)m->rider - 1;
             /* Gravity and the preceding basket carry do not set the action's
              * movement bit. Only a moving action sweeps from the last
@@ -481,12 +542,7 @@ static int displace(BfmVillageMotion *m, const uint32_t velocity[3], int require
                 (velocity[1] && (!m->airborne || (m->jump.inherited_velocity && m->jump.vertical_q16)));
             const int16_t *previous = moved ? previous_foot : candidate.xyz;
             deck_stationary = !memcmp(previous, candidate.xyz, sizeof candidate.xyz);
-            if (m->mine_fan)
-                deck_contact = bfm_mine_shaft_fan_probe(m->mine_fan, previous, candidate.xyz,
-                                                       m->mine_action_foot, &rider, deck_foot);
-            else
-                deck_contact = bfm_village_mine_decks_probe(m->mine_wheels, previous, candidate.xyz,
-                                                            m->mine_action_foot, &rider, deck_foot);
+            deck_contact = mine_platform_probe(m, previous, candidate.xyz, &rider, deck_foot);
             m->rider = (unsigned)(rider + 1);
             if (deck_contact == BFM_MINE_BASKET_BOARD || deck_contact == BFM_MINE_BASKET_RIDE ||
                 deck_contact == BFM_MINE_BASKET_TOUCH)
@@ -505,16 +561,35 @@ static int displace(BfmVillageMotion *m, const uint32_t velocity[3], int require
             bfm_forest_bank_latch_material(&m->bank_contact_reason,marked);
         }
         uint16_t mine_contact = 0;
-        if (m->woods_route.room >= 0x3044 && m->woods_route.room <= 0x3046) {
+        unsigned garden_wall = 0;
+        if (m->woods_route.room >= 0x3044 && m->woods_route.room <= 0x3047) {
             /* A stride can cross the marked passage and its sloped lip together.
              * Capture the marker before the terrain sweep projects the endpoint. */
             int16_t stride[3];
             memcpy(stride, candidate.xyz, sizeof stride);
-            bfm_village_ground_support_probe(m->ground, m->airborne != 0, previous_foot,
-                                             stride, &mine_contact);
+            if (m->mine_orbits && m->airborne) {
+                unsigned mask = bfm_village_ground_support_normal(m->ground, 1, previous_foot,
+                                                                  stride, &mine_contact, floor.normal);
+                /* A cliff projects an airborne stride sideways even when the
+                 * foot never touches a supporting floor on that field. */
+                if (mask == 0x8000 || mask == (0x8000 | 0x2000)) {
+                    garden_wall = mask;
+                    memcpy(candidate.xyz, stride, sizeof stride);
+                }
+                if (mask == (0x8000 | 0x2000)) {
+                    floor.height = stride[1];
+                    floor.flags = mine_contact;
+                    floor.slope = 0x2000;
+                }
+            } else {
+                bfm_village_ground_support_probe(m->ground, m->airborne != 0,
+                                                 previous_foot, stride, &mine_contact);
+            }
         }
         BfmVillageGroundResult hit;
-        if (m->lake_current_posted && !m->airborne) {
+        if (garden_wall) {
+            hit = garden_wall & 0x2000 ? BFM_VILLAGE_GROUND_FOOTING : BFM_VILLAGE_GROUND_AIR;
+        } else if (m->lake_current_posted && !m->airborne) {
             hit = lake_ground_current(m, candidate.xyz, &floor);
         } else if (m->mine_gate || m->maze_gate.actor || m->bank_returns) {
             hit = bfm_village_ground_bank_step(m->ground,m->player.root.xyz,candidate.xyz,
@@ -529,7 +604,7 @@ static int displace(BfmVillageMotion *m, const uint32_t velocity[3], int require
                 hit = bfm_village_ground_air(m->ground,above,candidate.xyz,&floor);
             }
         } else if ((m->trail_gate || m->valley_rocks || m->woods_route.room == 0x3043 ||
-                    m->woods_route.room == 0x3044 || m->woods_route.room == 0x3046) &&
+                    m->woods_route.room == 0x3044 || lake_or_garden(m)) &&
                    !sliding && m->airborne) {
             hit = bfm_village_ground_air_passage(m->ground,m->player.root.xyz,candidate.xyz,
                                                   &floor,&m->player.wall_contact);
@@ -610,8 +685,8 @@ static int displace(BfmVillageMotion *m, const uint32_t velocity[3], int require
         /* A steep face can push a falling player sideways without supporting
          * the feet. The ordinary Valley jump uses no contact output. */
         if (hit == BFM_VILLAGE_GROUND_FOOTING && floor.slope == 0x8000 &&
-            ((m->mine_wheels || m->mine_fan) ? deck_contact == BFM_MINE_BASKET_MISS :
-                (contact || m->woods_route.room == 0x3046 || (m->valley_rocks && m->airborne))))
+            (mine_has_platforms(m) ? deck_contact == BFM_MINE_BASKET_MISS :
+                (contact || lake_or_garden(m) || (m->valley_rocks && m->airborne))))
             hit = BFM_VILLAGE_GROUND_AIR;
         if (contact) {
             contact->landed = m->airborne && hit == BFM_VILLAGE_GROUND_FOOTING;
@@ -726,6 +801,7 @@ static void mine_begin_fall(BfmVillageMotion *m, int striding, BfmBedroomAction 
      * resetting the vertical velocity already changed by the fan. */
     m->airborne = 1;
     m->jump.active = m->jump.hurt_fall = m->jump.inherited_velocity = 1;
+    m->jump.camera_offset = (m->player.root.yaw - m->orbit_camera_yaw) & 4095;
     m->jump.phase = BFM_FOREST_JUMP_FALLING;
     m->jump.phase_tick = m->jump.neutral = 0;
     m->jump.steering = m->jump.stride = striding;
@@ -736,7 +812,7 @@ static void mine_begin_fall(BfmVillageMotion *m, int striding, BfmBedroomAction 
 
 static int mine_stride(const BfmVillageMotion *m)
 {
-    return m->mine_fan || m->woods_route.room == 0x3046;
+    return m->mine_fan || lake_or_garden(m);
 }
 
 static int mine_has_stationary_support(BfmVillageMotion *m, unsigned terrain_mode)
@@ -744,10 +820,10 @@ static int mine_has_stationary_support(BfmVillageMotion *m, unsigned terrain_mod
     if (m->lake_current_posted) return lake_current_at_rest(m);
     int16_t foot[3];
     memcpy(foot, m->mine_action_foot, sizeof foot);
-    if (m->mine_fan) {
+    if (m->mine_fan || m->mine_orbits) {
         int rider = (int)m->rider - 1;
-        BfmMineBasketContact deck = bfm_mine_shaft_fan_probe(m->mine_fan, m->mine_action_foot,
-            m->mine_action_foot, m->mine_action_foot, &rider, foot);
+        BfmMineBasketContact deck = mine_platform_probe(m, m->mine_action_foot, m->mine_action_foot,
+                                                       &rider, foot);
         m->rider = (unsigned)(rider + 1);
         if (deck != BFM_MINE_BASKET_MISS) {
             for (unsigned axis = 0; axis < 3; ++axis)
@@ -769,7 +845,7 @@ static int ordinary_input(BfmVillageMotion *m, int x, int y, int camera,
     if (magnitude > 127) magnitude = 127;
     /* The corridor's first pad field selects the walking pose. Facing
      * follows the stick when that action integrates its first stride. */
-    int lake = m->woods_route.room == 0x3046;
+    int lake = lake_or_garden(m);
     int selecting_walk = !m->walking && !m->airborne;
     int keep_heading = (m->mine_fan && m->landed) || (lake && (m->landed || selecting_walk)) ||
                        (m->woods_route.room == 0x3044 && selecting_walk && !m->landed);
@@ -905,9 +981,25 @@ static int woods_input(BfmVillageMotion *m, int x, int y, int camera,
     int steer = power >= 16;
     if (m->jump.pressed && !m->airborne) {
         int recovering = m->jump.active;
-        if (m->mine_wheels || m->mine_fan) m->rider = 0;
+        int garden_rejump = m->mine_orbits && recovering && m->jump.phase == BFM_FOREST_JUMP_LANDING;
+        if (m->mine_orbits) {
+            /* A jump straight out of the landing action turns to the new
+             * direction on the launch field, before its first moving stride. */
+            if (garden_rejump) {
+                if (m->orbit_landing_pad.sampled) {
+                    x = m->orbit_landing_pad.x;
+                    y = m->orbit_landing_pad.y;
+                }
+                steer = x || y;
+                if (steer)
+                    m->player.root.yaw = (unsigned)(camera + bfm_waypoint_heading(-x, y)) & 4095;
+            }
+            m->jump.camera_offset = (m->player.root.yaw - m->orbit_camera_yaw) & 4095;
+        }
+        if (m->mine_orbits) m->player.events |= BFM_VILLAGE_JUMP_STARTED;
+        if (mine_has_platforms(m)) m->rider = 0;
         m->jump.active = 1;
-        if (m->woods_route.room == 0x3046) {
+        if (lake_or_garden(m)) {
             m->jump.stride = m->brake || (m->walking && m->speed) ||
                 (recovering && (m->jump.side_q16 || (m->jump.steering && m->speed)));
         } else {
@@ -918,15 +1010,22 @@ static int woods_input(BfmVillageMotion *m, int x, int y, int camera,
         m->jump.phase = BFM_FOREST_JUMP_RISING;
         m->jump.phase_tick = m->jump.neutral = 0;
         m->jump.steering = steer;
-        if (!m->walking && (!recovering || !m->speed)) m->speed = 9*Q - Q/16;
+        if (garden_rejump && !steer) m->speed = 0;
+        else if (!m->walking && (!recovering || !m->speed)) m->speed = 9*Q - Q/16;
         m->fall_speed = -18*Q;
         m->landed = m->brake = 0;
         m->airborne = 1;
         return 1;
     }
     if (m->jump.active && m->jump.phase != BFM_FOREST_JUMP_LANDING) {
+        /* The garden camera can turn while Musashi is in the air. Preserve
+         * his launch direction relative to that camera until new input. */
+        if (m->mine_orbits)
+            m->player.root.yaw = (m->orbit_camera_yaw + m->jump.camera_offset) & 4095;
         if (steer) {
             m->player.root.yaw = (unsigned)(camera+bfm_waypoint_heading(-x,y)) & 4095;
+            if (m->mine_orbits)
+                m->jump.camera_offset = (m->player.root.yaw - m->orbit_camera_yaw) & 4095;
             m->jump.steering = 1;
             m->jump.neutral = 0;
             if (m->speed < 8*Q) m->speed = 9*Q;
@@ -1056,7 +1155,7 @@ static const uint8_t *exit_floor(const BfmVillageMotion *m)
         }
         if (m->trail_gate && touches_gate(foot,m->trail_gate)) return m->outgoing;
         const uint8_t *woods_door = bfm_woods_box_passage(&m->woods_route,foot,m->player.wall_contact);
-        if (woods_door && (m->woods_route.room != 0x3046 || woods_door == m->woods_route.passage))
+        if (woods_door && (m->woods_route.room != 0x3046 || woods_door == m->woods_route.passage || m->lake_garden_open))
             return woods_door;
         const uint8_t *maze = bfm_forest_maze_gate_contact(&m->maze_gate,
                                                           m->player.wall_contact, foot);
@@ -1174,10 +1273,15 @@ static void remember_mountain_bank(BfmVillageMotion *m)
 
 /* Search a ring in world space. The bank can be close to a cliff, so each
  * candidate must have a plain landing and a clear path from the saved foot. */
+static int swept_shore(const BfmVillageMotion *m)
+{
+    return m->mountain_jump || m->woods_route.room == 0x3047;
+}
+
 static int shore_probe(BfmVillageMotion *m, unsigned mode, const int16_t start[3],
                        int16_t end[3], BfmForestContact *floor)
 {
-    if (!m->mountain_jump)
+    if (!swept_shore(m))
         return bfm_village_ground_clear_floor(m->ground, start, end, mode != 0, floor);
     uint16_t material;
     if (bfm_village_ground_support_probe(m->ground, mode, start, end, &material) != 0x2000)
@@ -1215,7 +1319,7 @@ static int woods_shore_point(BfmVillageMotion *m, unsigned radius, int16_t out[3
         foot[1] += 6;
         if (!shore_probe(m,2,start,foot,&floor)) continue;
         memcpy(out,start,sizeof start);
-        if (!m->mountain_jump ||
+        if (!swept_shore(m) ||
             bfm_village_ground_air(m->ground,start,foot,&floor) == BFM_VILLAGE_GROUND_FOOTING)
             memcpy(m->player.root.normal,floor.normal,sizeof floor.normal);
         return 1;
@@ -1223,31 +1327,45 @@ static int woods_shore_point(BfmVillageMotion *m, unsigned radius, int16_t out[3
     return 0;
 }
 
-static void enter_woods_water_if_touched(BfmVillageMotion *m)
+static void hold_water_motion(BfmVillageMotion *m)
 {
-    if (!m->woods_entrance || (m->material & 255) != 2 || m->airborne ||
-        m->rider || m->water.bypass) return;
-    m->player.events |= BFM_VILLAGE_WATER_HIT;
     m->player.controlled = 0;
     m->player.root.busy = 1;
     m->airborne = m->landed = m->walking = m->brake = m->sliding = 0;
     m->player.wall_contact = 0;
     m->speed = m->fall_speed = 0;
     m->material = 0;
+}
+
+static void enter_woods_water_if_touched(BfmVillageMotion *m)
+{
+    if (!m->woods_entrance || (m->material & 255) != 2 || m->airborne ||
+        m->rider || m->water.bypass) return;
+    m->player.events |= BFM_VILLAGE_WATER_HIT;
     m->water.age = 1;
     m->water.search_radius = 0;
+    /* The submerged floor posts its material at the end of the chamber
+     * landing. That landing still publishes its body before the recipient
+     * takes control on the next field. */
+    if (m->woods_route.room == 0x3047)
+        memcpy(m->orbit_target.hurt_point, m->player.root.xyz, sizeof m->orbit_target.hurt_point);
+    else
+        hold_water_motion(m);
 }
 
 static int step_woods_water(BfmVillageMotion *m)
 {
     if (m->water.age <= 17) {
-        if (m->water.age == 1) m->player.events |= BFM_VILLAGE_WATER_SPLASH;
+        if (m->water.age == 1) {
+            m->player.events |= BFM_VILLAGE_WATER_SPLASH;
+            if (m->woods_route.room == 0x3047) hold_water_motion(m);
+        }
         m->position[1] += 4*Q + (int)m->water.age*Q/4;
         m->player.water_hidden = m->water.age == 17;
         ++m->water.age;
         if (!publish_root(m) ||
             !bfm_bedroom_motion_step(m->ordinary,BFM_BEDROOM_NONE,&m->player.pose)) return 0;
-        if (!m->jump.active) return 1;
+        if (!m->jump.active || m->woods_route.room == 0x3047) return 1;
         ++m->jump.phase_tick;
         return woods_air_pose(m);
     }
@@ -1278,12 +1396,17 @@ static int step_woods_water(BfmVillageMotion *m)
         m->player.root.normal[1] = -4096;
     }
     for (unsigned i = 0; i < 3; ++i)
-        m->position[i] = (int64_t)landing[i]*Q + (m->mountain_jump ? 0 : m->position[i] & (Q-1));
+        m->position[i] = (int64_t)landing[i]*Q + (swept_shore(m) ? 0 : m->position[i] & (Q-1));
     m->water.age = m->water.search_radius = 0;
     memset(&m->jump,0,sizeof m->jump);
     m->player.water_hidden = m->player.root.busy = 0;
     m->player.controlled = 1;
     m->player.events |= BFM_VILLAGE_WATER_RETURN;
+    if (m->woods_route.room == 0x3047) {
+        if (!publish_root(m) || !bfm_bedroom_motion_reenter_stance(m->ordinary,-1)) return 0;
+        bfm_bedroom_motion_publish_upright(m->ordinary,&m->player.pose);
+        return bfm_bedroom_motion_external_face(m->ordinary,17,1,&m->player.pose);
+    }
     return publish_root(m) &&
            bfm_bedroom_motion_step(m->ordinary,BFM_BEDROOM_STAND,&m->player.pose);
 }
@@ -1314,19 +1437,20 @@ static int woods_departure(BfmVillageMotion *m, const uint8_t *gate, int camera,
     return ordinary_input(m,x,y,camera,action,NULL);
 }
 
-/* The lake overlays its surface-specific sound lists on the room image.
+/* Each room mounts its own surface sound lists.
  * Walking alternates feet on the body animation's contact marker; braking
  * and landing use separate lists and leave the next foot unchanged. */
 static void lake_ground_sound(BfmVillageMotion *m, int walking, int braking, int landing)
 {
     unsigned surface = m->material >> 13;
+    uint32_t table = m->woods_route.room == 0x3047 ? 0x801873d8u : 0x80184824u;
     uint32_t address;
     if (landing) {
-        address = 0x80184864u + 2 * surface;
+        address = table + 0x40 + 2 * surface;
     } else if (braking) {
-        address = 0x80184854u + 2 * surface;
+        address = table + 0x30 + 2 * surface;
     } else if (walking && m->player.pose.body_contact == 8) {
-        address = 0x80184824u + 4 * surface + (m->lake_step_foot ? 0u : 2u);
+        address = table + 4 * surface + (m->lake_step_foot ? 0u : 2u);
         m->lake_step_foot ^= 1u;
     } else {
         return;
@@ -1343,13 +1467,13 @@ static int advance(BfmVillageMotion *m, int stick_x, int stick_y, int camera,
     int standing = 0;
     int valley = m->woods_route.room == 0x302b;
     int switchback = m->woods_route.room == 0x3044;
-    int station = m->woods_route.room == 0x3045 || m->woods_route.room == 0x3046;
+    int station = m->woods_route.room == 0x3045 || lake_or_garden(m);
     int lake_grounded = m->lake_current_posted && !m->airborne;
-    int lake_player = m->woods_route.room == 0x3046;
+    int lake_player = lake_or_garden(m);
     int lake_air = lake_player && m->airborne && m->jump.active;
     int lake_was_grounded = lake_player && !m->airborne;
     int descending = lake_air && m->fall_speed >= 0;
-    int swing = lake_air && run && run->has_player &&
+    int swing = lake_air && m->lake_blade_data && run && run->has_player &&
                 (m->lake_square || bfm_shaft_jump_blade_active(&m->lake_blade));
     BfmForestTransform prior_model;
     if (swing) {
@@ -1524,6 +1648,10 @@ static int advance(BfmVillageMotion *m, int stick_x, int stick_y, int camera,
             }
         } else if (m->field_jumps) {
             if (!woods_input(m,stick_x,stick_y,camera,&action,&standing)) return 0;
+            if (m->woods_route.room == 0x3047) {
+                enter_woods_water_if_touched(m);
+                if (!m->water.age) remember_mountain_bank(m);
+            }
         } else if (!ordinary_input(m,stick_x,stick_y,camera,&action,&standing)) return 0;
         break;
     }
@@ -1632,7 +1760,10 @@ int bfm_village_motion_examine_tick(BfmVillageMotion *m, BfmGameplayRun *run)
     int tired = run && bfm_field_tired_stance(run->player.record);
     if (!bfm_bedroom_motion_examine_tick(next.ordinary,tired,!bfm_gameplay_story_flag(run,303),
                                          &next.player.pose)) return 0;
-    next.walking = next.brake = next.speed = next.fall_speed = 0;
+    next.walking = next.brake = next.speed = 0;
+    /* On the summit, examining a field actor retains the last landing's
+     * vertical speed for the next fall, even after a long conversation. */
+    if (next.woods_route.room != 0x3047) next.fall_speed = 0;
     next.player.root.locomotion_edge = BFM_TRAVEL_NONE;
     *m = next;
     return 1;
@@ -1768,7 +1899,7 @@ int bfm_village_motion_mine_pit(BfmVillageMotion *m, BfmVillageMinePit *pit, Bfm
 
 int bfm_village_motion_mine_release_rider(BfmVillageMotion *m)
 {
-    if (!m || !mine_has_pits(m)) return 0;
+    if (!m || (!mine_has_pits(m) && m->woods_route.room != 0x3047)) return 0;
     m->rider = 0;
     if (!publish_root(m)) return 0;
     m->player.root.shadow_visible = 0;
@@ -1928,7 +2059,7 @@ int bfm_village_motion_step_woods_field(BfmVillageMotion *m, int x, int y, int c
 
 void bfm_village_motion_woods_exit_script(BfmVillageMotion *m, int enabled)
 {
-    if (!m || m->woods_route.room < 0x3043 || m->woods_route.room > 0x3046) return;
+    if (!m || m->woods_route.room < 0x3043 || m->woods_route.room > 0x3047) return;
     if (enabled && m->wait_for_exit_script) m->departure_tick = 0;
     m->wait_for_exit_script = !enabled;
 }
@@ -2061,7 +2192,7 @@ int bfm_village_motion_woods_reaction(BfmVillageMotion *m, BfmWoodsLilies *lilie
     if (!m || !contact || !m->player.controlled ||
         (m->room != (lilies ? UINT32_C(0x8018ea38) : UINT32_C(0x801910e4)) &&
          !(m->woods_route.room == 0x3044 && !lilies) &&
-         !(m->woods_route.room == 0x3046 && !lilies) &&
+         !(lake_or_garden(m) && !lilies) &&
          !(m->mountain_jump && !lilies && kind != BFM_WOODS_GUARD_RECOIL &&
            m->woods_route.room == 0x3026)) ||
         (unsigned)kind > BFM_WOODS_GUARD_RECOIL ||
@@ -2069,6 +2200,10 @@ int bfm_village_motion_woods_reaction(BfmVillageMotion *m, BfmWoodsLilies *lilie
     BfmVillageMotion next = *m;
     next.lilies = lilies;
     if (kind == BFM_WOODS_HURT_START) {
+        if (next.mine_orbits) {
+            memcpy(next.orbit_target.hurt_point, next.orbit_target.previous_foot, sizeof next.orbit_target.hurt_point);
+            next.orbit_target.hurt = 1;
+        }
         /* A wall grip is action 20. Class-one hurt starts a footing check
          * immediately even though Musashi was suspended above the ground. */
         if (next.mountain_jump) next.airborne = next.box_air_action;
@@ -2094,6 +2229,19 @@ int bfm_village_motion_woods_reaction(BfmVillageMotion *m, BfmWoodsLilies *lilie
     } else {
         int16_t after_y;
         unsigned after_pad = lily_top(lilies,feet,&after_y);
+        if (next.mine_orbits && next.airborne) {
+            /* The initial receiver checks the eight-unit standing ray even
+             * on an airborne hit. Its floor material is posted without
+             * moving the feet or completing the airborne hurt reaction. */
+            next.material = 0;
+            if (kind == BFM_WOODS_HURT_START && next.mine_action_foot[1] <= INT16_MAX - 8) {
+                int16_t end[3] = {next.mine_action_foot[0], (int16_t)(next.mine_action_foot[1] + 8),
+                                  next.mine_action_foot[2]};
+                uint16_t material;
+                if (bfm_village_ground_support_probe(next.ground, 0, next.mine_action_foot, end, &material))
+                    hit.material = next.material = material;
+            }
+        }
         if (next.airborne && before_pad && after_pad == before_pad && before_y >= feet[1] &&
             after_y <= feet[1] && after_y < before_y) {
             hit.landed = 1;
@@ -2112,7 +2260,8 @@ int bfm_village_motion_woods_reaction(BfmVillageMotion *m, BfmWoodsLilies *lilie
             memcpy(next.position,m->position,sizeof next.position);
         }
     }
-    if (hit.material) enter_woods_water_if_touched(&next);
+    if (hit.material && (!next.mine_orbits || kind == BFM_WOODS_GUARD_RECOIL))
+        enter_woods_water_if_touched(&next);
     if (!publish_root(&next)) return 0;
     *m = next;
     *contact = hit;
@@ -2140,6 +2289,16 @@ int bfm_village_motion_ability_pose(BfmVillageMotion *m, unsigned face_slot, int
 int bfm_village_motion_combat_face(BfmVillageMotion *m, unsigned slot)
 {
     return m && bfm_bedroom_motion_external_face(m->ordinary, slot, 0, &m->player.pose);
+}
+
+int bfm_village_motion_mine_orbit_start_hurt_face(BfmVillageMotion *m, unsigned slot)
+{
+    return m && m->mine_orbits && bfm_bedroom_motion_start_hurt_face(m->ordinary, slot, &m->player.pose);
+}
+
+int bfm_village_motion_combat_face_after_step(BfmVillageMotion *m, unsigned slot)
+{
+    return m && bfm_bedroom_motion_external_face(m->ordinary, slot, 1, &m->player.pose);
 }
 
 int bfm_village_motion_woods_cut(BfmVillageMotion *m, BfmWoodsLilies *lilies,
@@ -2211,7 +2370,9 @@ void bfm_village_motion_woods_condition(BfmVillageMotion *m, int tired)
     if (m) bfm_bedroom_motion_stance_condition(m->ordinary, tired);
 }
 
-static int resolve_woods_footing(BfmVillageMotion *m, int tired, int blade_held)
+typedef enum { FOOTING_STANCE, FOOTING_HELD_BLADE, FOOTING_REST } FootingPose;
+
+static int resolve_woods_footing(BfmVillageMotion *m, int tired, FootingPose pose)
 {
     if (!m || !m->player.controlled || !m->ground) return 0;
     /* A Valley pit completes its safe-ground placement before the next
@@ -2219,21 +2380,22 @@ static int resolve_woods_footing(BfmVillageMotion *m, int tired, int blade_held)
      * by treating its feet as resting on the terrain underneath. */
     int valley_return = m->valley_rocks && !m->airborne && !m->rider;
     if (m->room != UINT32_C(0x801910e4) &&
-        !valley_return && m->woods_route.room != 0x3044 && m->woods_route.room != 0x3046 &&
+        !valley_return && m->woods_route.room != 0x3044 && !lake_or_garden(m) &&
         !(m->woods_route.room == 0x3026 && m->mountain_jump) &&
         (m->room != UINT32_C(0x8018ea38) || !m->lilies)) return 0;
     BfmVillageMotion next = *m;
     int16_t feet[3];
-    memcpy(feet, next.player.root.xyz, sizeof feet);
+    if (next.mine_orbits) {
+        for (unsigned axis = 0; axis < 3; ++axis) feet[axis] = (int16_t)high(next.position[axis]);
+    } else memcpy(feet, next.player.root.xyz, sizeof feet);
     unsigned rider = 0;
     if (next.lilies) {
         if (next.rider)
             rider = bfm_woods_lilies_support(next.lilies, next.rider, next.player.root.xyz, feet);
         if (!rider) rider = bfm_woods_lilies_land(next.lilies, next.player.root.xyz, feet, 1);
-    } else if (next.mine_wheels) {
+    } else if (next.mine_wheels || next.mine_orbits) {
         int deck = (int)next.rider - 1;
-        bfm_village_mine_decks_probe(next.mine_wheels, next.mine_action_foot, next.mine_action_foot,
-                                     next.mine_action_foot, &deck, feet);
+        mine_platform_probe(&next, next.mine_action_foot, next.mine_action_foot, &deck, feet);
         rider = (unsigned)(deck + 1);
     }
     next.rider = rider;
@@ -2280,6 +2442,8 @@ static int resolve_woods_footing(BfmVillageMotion *m, int tired, int blade_held)
         next.jump.active = next.jump.hurt_fall = 1;
         next.jump.phase = BFM_FOREST_JUMP_FALLING;
         next.jump.inherited_velocity = 1;
+        if (next.mine_orbits)
+            next.jump.camera_offset = (next.player.root.yaw - next.orbit_camera_yaw) & 4095;
         next.jump.stride = next.jump.steering = next.speed != 0;
         if (!bfm_bedroom_motion_reenter_fall(next.ordinary, next.jump.stride)) return 0;
     } else if (support & 0x4000u) {
@@ -2288,10 +2452,10 @@ static int resolve_woods_footing(BfmVillageMotion *m, int tired, int blade_held)
         if (!bfm_bedroom_motion_reenter_slide(next.ordinary)) return 0;
     } else {
         next.speed = 0;
-        if (blade_held) {
+        if (pose == FOOTING_HELD_BLADE) {
             /* The swing supplies the body key while the face continues once. */
             if (!bfm_bedroom_motion_external_face(next.ordinary, 0, 0, &next.player.pose)) return 0;
-        } else {
+        } else if (pose == FOOTING_STANCE) {
             if (!bfm_bedroom_motion_reenter_stance(next.ordinary, tired)) return 0;
             next.reported_stand = 1;
         }
@@ -2302,13 +2466,14 @@ static int resolve_woods_footing(BfmVillageMotion *m, int tired, int blade_held)
 
 int bfm_village_motion_box_blade_hold(BfmVillageMotion *m, int finishing)
 {
-    if (!m || (!m->mountain_jump && m->woods_route.room != 0x3046) || !bfm_village_motion_grounded(m) ||
+    if (!m || (!m->mountain_jump && !lake_or_garden(m)) || !bfm_village_motion_grounded(m) ||
         m->grip.pole || m->water.age || m->sliding || m->talk != NO_TALK ||
         bfm_village_motion_woods_departing(m)) return 0;
     BfmVillageMotion next = *m;
     begin_field(&next);
     next.player.root.locomotion_edge = BFM_TRAVEL_NONE;
-    if (!resolve_woods_footing(&next, -1, !finishing) || !publish_root(&next)) return 0;
+    FootingPose pose = finishing ? FOOTING_STANCE : FOOTING_HELD_BLADE;
+    if (!resolve_woods_footing(&next, -1, pose) || !publish_root(&next)) return 0;
     if (finishing && !next.airborne && !next.sliding)
         bfm_bedroom_motion_publish_upright(next.ordinary, &next.player.pose);
     *m = next;
@@ -2317,14 +2482,19 @@ int bfm_village_motion_box_blade_hold(BfmVillageMotion *m, int finishing)
 
 int bfm_village_motion_woods_finish_hurt(BfmVillageMotion *m, int tired)
 {
-    if (!resolve_woods_footing(m, tired, 0)) return 0;
+    if (!resolve_woods_footing(m, tired, FOOTING_STANCE)) return 0;
+    if (m->mine_orbits) {
+        m->orbit_target.hurt = 0;
+        enter_woods_water_if_touched(m);
+        if (!publish_root(m)) return 0;
+    }
     bfm_bedroom_motion_publish_upright(m->ordinary, &m->player.pose);
     return 1;
 }
 
 int bfm_village_motion_woods_revive(BfmVillageMotion *m, int tired)
 {
-    return resolve_woods_footing(m, tired, 0);
+    return resolve_woods_footing(m, tired, FOOTING_STANCE);
 }
 
 int bfm_village_motion_woods_sliding(const BfmVillageMotion *m)
@@ -2619,7 +2789,7 @@ static int begin_ingress(BfmVillageMotion *m, uint32_t script)
 int bfm_village_motion_ingress_clock_running(const BfmVillageMotion *m)
 {
     return m && m->ingress > m->ingress_walk + 2 +
-        (m->woods_route.room == 0x3045 || m->woods_route.room == 0x3046);
+        (m->woods_route.room == 0x3045 || lake_or_garden(m));
 }
 
 static int load_bank_returns(BfmVillageMotion *m, const uint8_t *room, unsigned story)
@@ -2931,6 +3101,8 @@ int bfm_village_motion_lower_orb(const BfmVillageMotion *m, unsigned orb, uint16
 
 int bfm_village_motion_mine_orb(const BfmVillageMotion *m, unsigned orb, uint16_t tiles[512][1024])
 {
+    if (m && m->woods_route.room == 0x3047)
+        return bfm_field_blade_palette(m->ordinary, UINT32_C(0x801880e8), orb, tiles);
     if (m && m->woods_route.room == 0x3046)
         return bfm_field_blade_palette(m->ordinary, UINT32_C(0x80185534), orb, tiles);
     if (m && m->woods_route.room == 0x3045)
@@ -3031,6 +3203,15 @@ static int register_mine_gates(BfmVillageMotion *m, const uint8_t *room, unsigne
 {
     const uint8_t *actors = at(&m->scene, read32(room + 0xb4), 40);
     const uint8_t *west = room_door(m, room, 0), *east = room_door(m, room, 1);
+    if (room_id == 0x3047) {
+        /* The southern door is the only passage actor. The other numbered
+         * station in the room table belongs to the interior script. */
+        if (!actors || !west || read16(actors + 6) != 126 ||
+            read32(west) != UINT32_C(0x00013046) ||
+            at(&m->scene, read32(actors + 16), 36) != west) return 0;
+        m->woods_route = (BfmWoodsBoxRoute){.room=room_id, .passage=west, .passage_actor=actors};
+        return 1;
+    }
     if (!actors || !west || !east || read16(actors + 6) != 126 || read16(actors + 26) != 126 ||
         read32(west) != (UINT32_C(0x10000) + room_id - 1u) || read32(east) != room_id + 1u ||
         at(&m->scene, read32(actors + 16), 36) != west ||
@@ -3064,9 +3245,11 @@ static BfmVillageMotion *open_mine_passage(const uint8_t *scene, size_t bytes,
     } rooms[] = {
         {0x80180c54, 0x80184870, 0x801832b0, 0x801846fc, 0x80184708},
         {0x8017e300, 0x80181f28, 0x8018095c, 0x80181e30, 0x80181e3c},
-        {0x80181d20, 0x80185a50, 0x8018437c, 0x80185960, 0x8018596c}
+        {0x80181d20, 0x80185a50, 0x8018437c, 0x80185960, 0x8018596c},
+        {0x801848d4, 0x80188ba8, 0x80186f30, 0x80188a28, 0x80188a34}
     };
-    if (!scene || !main || !disc || entrance > 1 || room_id < 0x3044 || room_id > 0x3046) return NULL;
+    if (!scene || !main || !disc || entrance > 1 || room_id < 0x3044 || room_id > 0x3047 ||
+        (room_id == 0x3047 && entrance != 0)) return NULL;
     unsigned field = room_id - 0x3044;
     BfmVillageMotion *m = calloc(1, sizeof *m);
     if (!m) return NULL;
@@ -3103,8 +3286,14 @@ static BfmVillageMotion *open_mine_passage(const uint8_t *scene, size_t bytes,
         const uint8_t *door = room_door(m, room, entrance);
         if (!door || !place_at_door(m, door) || !begin_ingress(m, rooms[field].entry_walk)) goto fail;
         m->ingress_stop_pending = room_id != 0x3044;
+        if (room_id == 0x3047) {
+            m->woods_entrance = door + 16;
+            memcpy(m->water.bank, m->player.root.xyz, sizeof m->water.bank);
+        }
     }
     m->bank_entrance = m->player.root;
+    if (room_id == 0x3047)
+        memcpy(m->orbit_target.point, m->bank_entrance.xyz, sizeof m->orbit_target.point);
     return m;
 fail:
     bfm_village_motion_free(m);
@@ -3129,6 +3318,17 @@ BfmVillageMotion *bfm_village_motion_mine_lake(const uint8_t *scene, size_t byte
     return open_mine_passage(scene, bytes, main, main_bytes, 0x3046, entrance, NULL, disc);
 }
 
+BfmVillageMotion *bfm_village_motion_mine_garden(const uint8_t *scene, size_t bytes,
+    const uint8_t *main, size_t main_bytes, unsigned entrance, const MusashiDiscMedia *disc)
+{
+    return open_mine_passage(scene, bytes, main, main_bytes, 0x3047, entrance, NULL, disc);
+}
+
+void bfm_village_motion_mine_lake_garden_exit(BfmVillageMotion *m, int enabled)
+{
+    if (m && m->woods_route.room == 0x3046) m->lake_garden_open = enabled != 0;
+}
+
 void bfm_village_motion_mine_shaft_lake_exit(BfmVillageMotion *m, int enabled)
 {
     if (m && m->woods_route.room == 0x3045) m->shaft_lake_open = enabled != 0;
@@ -3137,9 +3337,92 @@ void bfm_village_motion_mine_shaft_lake_exit(BfmVillageMotion *m, int enabled)
 void bfm_village_motion_mine_lake_fields(BfmVillageMotion *m,
     const BfmVillageMineLakeFields *fields, unsigned actor_tick)
 {
-    if (!m || m->woods_route.room != 0x3046) return;
+    if (!m || !lake_or_garden(m)) return;
     m->lake_fields = fields;
     m->lake_field_tick = actor_tick;
+}
+
+void bfm_village_motion_mine_orbits_begin_field(BfmVillageMotion *m, BfmMine3047Orbits *orbits)
+{
+    if (!m || m->woods_route.room != 0x3047) return;
+    memcpy(m->orbit_target.previous_foot, m->mine_action_foot, sizeof m->mine_action_foot);
+    m->mine_orbits = orbits;
+    m->lake_ground_sound = 0;
+    for (unsigned axis = 0; axis < 3; ++axis)
+        m->mine_action_foot[axis] = (int16_t)high(m->position[axis]);
+}
+
+void bfm_village_motion_mine_orbits_begin_view(BfmVillageMotion *m, BfmMine3047Orbits *orbits, int pad_yaw)
+{
+    bfm_village_motion_mine_orbits_begin_field(m, orbits);
+    if (m && m->woods_route.room == 0x3047) {
+        m->orbit_camera_yaw = (unsigned)pad_yaw & 4095;
+        m->orbit_view_prepared = 1;
+    }
+}
+
+int bfm_village_motion_mine_orbit_recoil(BfmVillageMotion *m, unsigned yaw,
+    int32_t dx_q16, int32_t dz_q16, BfmWoodsMotionContact *contact)
+{
+    if (!m || !m->mine_orbits) return 0;
+    unsigned previous = m->player.root.yaw;
+    m->player.root.yaw = yaw & 4095;
+    if (bfm_village_motion_woods_reaction(m, NULL, BFM_WOODS_GUARD_RECOIL, dx_q16, dz_q16, contact))
+        return 1;
+    m->player.root.yaw = previous;
+    return 0;
+}
+
+void bfm_village_motion_mine_orbit_chest(BfmVillageMotion *m, const BfmMisteriaChest *chest)
+{
+    if (m && m->woods_route.room == 0x3047) m->orbit_chest = chest;
+}
+
+static void garden_chest_shadow(const BfmMisteriaChest *chest, BfmBedroomRoot *shadow)
+{
+    if (!chest) return;
+    int y = shadow->xyz[1];
+    int16_t from[3] = {shadow->xyz[0], y < INT16_MIN + 16 ? INT16_MIN : y - 16, shadow->xyz[2]};
+    int16_t to[3] = {from[0], y > INT16_MAX - 752 ? INT16_MAX : y + 752, from[2]};
+    for (unsigned part = 0; part < 2; ++part) {
+        const BfmForestGuardBox *box;
+        const BfmForestTransform *root;
+        int16_t center[3], hit[3], normal[3];
+        if (bfm_misteria_chest_shape(chest, part, &box, &root) &&
+            bfm_forest_guard_contact_point(box, root, from, to, center, hit, normal) &&
+            (!shadow->shadow_visible || hit[1] < shadow->shadow_xyz[1])) {
+            memcpy(shadow->shadow_xyz, hit, sizeof hit);
+            memcpy(shadow->shadow_normal, normal, sizeof normal);
+            shadow->shadow_visible = 1;
+        }
+    }
+}
+
+int bfm_village_motion_mine_orbits_turn(BfmVillageMotion *m)
+{
+    if (!m || !m->mine_orbits) return 0;
+    m->orbit_view_prepared = 0;
+    int32_t foot[3];
+    for (unsigned axis = 0; axis < 3; ++axis) foot[axis] = (int32_t)m->position[axis];
+    int yaw = bfm_mine_3047_orbits_step(m->mine_orbits, bfm_village_motion_mine_rider(m), foot);
+    m->player.root.yaw = (m->player.root.yaw + (unsigned)yaw) & 4095;
+    BfmBedroomRoot shadow = m->player.root;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        m->position[axis] = foot[axis];
+        shadow.xyz[axis] = (int16_t)high(foot[axis]);
+    }
+    if (!bfm_bedroom_travel_air_shadow(m->scene.data, m->scene.bytes, m->room, &shadow)) return 0;
+    /* Sinking suppresses the shadow on the first downward field. The
+     * contact field still has its standing shadow at the waterline. */
+    if (m->water.age > 1) shadow.shadow_visible = 0;
+    else {
+        bfm_mine_3047_orbits_shadow(m->mine_orbits, shadow.xyz, &shadow);
+        garden_chest_shadow(m->orbit_chest, &shadow);
+    }
+    memcpy(m->player.root.shadow_xyz, shadow.shadow_xyz, sizeof shadow.shadow_xyz);
+    memcpy(m->player.root.shadow_normal, shadow.shadow_normal, sizeof shadow.shadow_normal);
+    m->player.root.shadow_visible = shadow.shadow_visible;
+    return 1;
 }
 
 unsigned bfm_village_motion_mine_lake_take_sound(BfmVillageMotion *m)
@@ -3308,7 +3591,9 @@ void bfm_village_motion_mine_begin_field(BfmVillageMotion *m, BfmVillageMineWhee
 
 int bfm_village_motion_mine_rider(const BfmVillageMotion *m)
 {
-    return m && m->mine_wheels ? (int)m->rider - 1 : -1;
+    if (!m || (!m->mine_wheels && !m->mine_orbits)) return -1;
+    if (m->mine_orbits && m->rider > BFM_MINE_3047_PLATFORMS) return -1;
+    return (int)m->rider - 1;
 }
 
 int bfm_village_motion_mine_turn_wheels(BfmVillageMotion *m, int gain[3])
@@ -3339,18 +3624,74 @@ void bfm_village_motion_mine_props(BfmVillageMotion *m, const BfmVillageMineProp
     m->mine_props_tick = tick;
 }
 
+void bfm_village_motion_mine_orbit_publish_target(BfmVillageMotion *m, const BfmSaveRecord *live,
+    BfmMineOrbitTargetPhase phase, int action_reveals, const int16_t decoy[3])
+{
+    if (!m || m->woods_route.room != 0x3047) return;
+    int checks_fatigue = phase == BFM_MINE_ORBIT_TARGET_ORDINARY || phase == BFM_MINE_ORBIT_TARGET_SCRIPT_START;
+    unsigned tired = checks_fatigue && live && bfm_field_tired_stance(live->progress);
+    int scripted_pad = phase == BFM_MINE_ORBIT_TARGET_SCRIPT_START || phase == BFM_MINE_ORBIT_TARGET_SCRIPT_HELD;
+    if (action_reveals) m->orbit_target.revealed = 1;
+    if (tired && !m->orbit_target.was_tired) m->orbit_target.revealed = 0;
+    m->orbit_target.was_tired = tired;
+    m->orbit_target.masked = scripted_pad || (tired && !m->orbit_target.revealed);
+    if (m->orbit_target.masked) return;
+    const int16_t *point = (m->water.age > 1 || m->orbit_target.hurt) ? m->orbit_target.hurt_point : m->player.root.xyz;
+    if (live && live->progress[0x49] == 23 && decoy) point = decoy;
+    memcpy(m->orbit_target.point, point, sizeof m->orbit_target.point);
+}
+
+const int16_t *bfm_village_motion_mine_orbit_target(const BfmVillageMotion *m, int16_t raw_foot[3])
+{
+    if (!m || m->woods_route.room != 0x3047 || !raw_foot) return NULL;
+    for (unsigned axis = 0; axis < 3; ++axis) raw_foot[axis] = (int16_t)high(m->position[axis]);
+    /* The outgoing tape remains installed through its terminal instruction
+     * and the ensuing room load. A queued transfer has not installed it yet. */
+    if (m->transfer && !m->wait_for_exit_script) return NULL;
+    return m->orbit_target.masked ? NULL : m->orbit_target.point;
+}
+
+unsigned bfm_village_motion_mine_orbit_action(const BfmVillageMotion *m)
+{
+    if (!m || m->woods_route.room != 0x3047) return 0;
+    if (m->water.age > 1 || m->orbit_target.hurt) return 25;
+    if (m->jump.active) return m->jump.hurt_fall ? 3 : 2;
+    if (m->airborne) return 3;
+    return m->walking || (m->ingress >= 3 && m->ingress <= m->ingress_walk + 3) ? 1u : 0u;
+}
+
 unsigned bfm_village_motion_mine_blade_slot(const BfmVillageMotion *m)
 {
-    if (!m || m->woods_route.room != 0x3046 || !m->player.controlled || m->airborne ||
+    if (!m || !lake_or_garden(m) || (m->mine_orbits && (m->water.age || m->orbit_target.hurt)) ||
+        !m->player.controlled || m->airborne ||
         m->sliding || m->talk != NO_TALK || bfm_village_motion_woods_departing(m)) return 0;
     return m->walking ? 2 : 1;
 }
 
 int bfm_village_motion_mine_blade_hold(BfmVillageMotion *m, int finishing, int redirect_yaw)
 {
-    if (!m || m->woods_route.room != 0x3046 || !bfm_village_motion_box_blade_hold(m, finishing)) return 0;
+    if (!m || !lake_or_garden(m) || !bfm_village_motion_box_blade_hold(m, finishing)) return 0;
     if (redirect_yaw >= 0) m->player.root.yaw = (unsigned)redirect_yaw & 4095u;
     return 1;
+}
+
+int bfm_village_motion_mine_rest(BfmVillageMotion *m, BfmFieldRest *rest)
+{
+    if (!m || !m->mine_orbits || !rest || rest->pose == BFM_FIELD_REST_FREE) return 0;
+    begin_field(m);
+    m->player.root.locomotion_edge = BFM_TRAVEL_NONE;
+    if (!resolve_woods_footing(m, -1, FOOTING_REST) || !publish_root(m)) return 0;
+    if (m->airborne || m->sliding) {
+        *rest = (BfmFieldRest){0};
+        return 1;
+    }
+    int result;
+    if (rest->pose == BFM_FIELD_REST_CHARGE)
+        result = bfm_bedroom_motion_field_charge(m->ordinary, !rest->ticks, &m->player.pose);
+    else
+        result = bfm_bedroom_motion_field_rest(m->ordinary, rest->pose, rest->ticks, &m->player.pose);
+    if (result) bfm_field_rest_advance(rest, result == 2);
+    return result != 0;
 }
 
 int bfm_village_motion_switchback_stance(BfmVillageMotion *m, unsigned facing,
@@ -3383,10 +3724,9 @@ int bfm_village_motion_switchback_stance(BfmVillageMotion *m, unsigned facing,
     return 1;
 }
 
-int bfm_village_motion_step_mine_lake_pad(BfmVillageMotion *m, BfmFieldInput input,
+static int step_lake_or_garden_pad(BfmVillageMotion *m, BfmFieldInput input,
     int camera_yaw, const uint8_t *progress, BfmGameplayRun *run)
 {
-    if (!m || m->woods_route.room != 0x3046) return 0;
     BfmVillageMotion next = *m;
     next.lake_pad = input.movement_pad == BFM_FIELD_PAD_ANALOG
         ? BFM_FIELD_PAD_ANALOG : BFM_FIELD_PAD_DIGITAL;
@@ -3405,6 +3745,36 @@ int bfm_village_motion_step_mine_lake_pad(BfmVillageMotion *m, BfmFieldInput inp
     next.lake_tired = 0;
     *m = next;
     return 1;
+}
+
+int bfm_village_motion_step_mine_lake_pad(BfmVillageMotion *m, BfmFieldInput input,
+    int camera_yaw, const uint8_t *progress, BfmGameplayRun *run)
+{
+    return m && m->woods_route.room == 0x3046 &&
+        step_lake_or_garden_pad(m, input, camera_yaw, progress, run);
+}
+
+int bfm_village_motion_step_mine_orbit(BfmVillageMotion *m, BfmFieldInput input,
+    int camera_yaw, const BfmSaveRecord *live, BfmGameplayRun *run)
+{
+    if (!m || m->woods_route.room != 0x3047) return 0;
+    unsigned ingress = m->ingress;
+    if (!m->orbit_view_prepared) bfm_village_motion_mine_orbits_begin_field(m, m->mine_orbits);
+    m->orbit_view_prepared = 0;
+    m->orbit_camera_yaw = (unsigned)camera_yaw & 4095;
+    m->orbit_landing_pad = input.charge_direction;
+    int previous_bypass = m->water.bypass;
+    m->water.bypass = previous_bypass || (live && live->variables[207]);
+    int stepped = step_lake_or_garden_pad(m, input, camera_yaw, live ? live->progress : NULL, run);
+    m->water.bypass = previous_bypass;
+    m->orbit_landing_pad.sampled = 0;
+    if (stepped && ingress != 1) {
+        BfmMineOrbitTargetPhase phase = BFM_MINE_ORBIT_TARGET_ORDINARY;
+        if (m->ingress) phase = BFM_MINE_ORBIT_TARGET_SCRIPT_HELD;
+        else if (ingress) phase = BFM_MINE_ORBIT_TARGET_SCRIPT_RELEASE;
+        bfm_village_motion_mine_orbit_publish_target(m, live, phase, 0, NULL);
+    }
+    return stepped;
 }
 
 int bfm_village_motion_step_mine_field(BfmVillageMotion *m, int x, int y, int camera_yaw,
@@ -3454,6 +3824,7 @@ int bfm_village_motion_can_examine(const BfmVillageMotion *m)
      * brake is a body clip inside the active standing action. Both test a
      * fresh Square before moving on their next field. */
     return m && m->player.phase == BFM_VILLAGE_CONTROL && m->player.controlled && !m->transfer &&
+           !(m->mine_orbits && (m->water.age || m->orbit_target.hurt)) &&
            m->talk == NO_TALK && !m->ingress && !m->airborne && !m->landed && !m->sliding;
 }
 

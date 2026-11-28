@@ -20,8 +20,12 @@ typedef struct {
     unsigned parts, pose_tick;
 } BfmVillageMineLakeFieldEvent;
 
-/* The mounted SC03/110 scene and live variables must outlive their actors. */
+/* The mounted scene and live variables must outlive their actors. */
 BfmVillageMineLakeFields *bfm_village_mine_lake_fields_open(const uint8_t *scene, size_t bytes,
+                                                            const uint8_t variables[256]);
+/* SC03/111 Chief Gravie and Cook Mary-Nade. The garden supports intact
+ * fields, contact and drawing. Rescue scripts are mounted by the lake only. */
+BfmVillageMineLakeFields *bfm_village_misteria_crystals_open(const uint8_t *scene, size_t bytes,
                                                             const uint8_t variables[256]);
 void bfm_village_mine_lake_fields_free(BfmVillageMineLakeFields *fields);
 void bfm_village_mine_lake_fields_step(BfmVillageMineLakeFields *fields, BfmGameplayRun *run,

@@ -814,6 +814,12 @@ static int play(Player *p, char *error, size_t size) {
                         if (result == BFM_BEDROOM_VOICE_STOPPED) bfm_desktop_voice_room_skip(p->voice);
                         if (bfm_bedroom_take_effect_release(p->bedroom))
                             bfm_desktop_voice_release_room_effects(p->voice);
+                        const BfmBedroomSound *sounds;
+                        size_t count;
+                        if (bfm_bedroom_mine_door_controls(p->bedroom)) {
+                            count = bfm_bedroom_take_effects(p->bedroom, &sounds);
+                            bfm_desktop_voice_room_effects(p->voice, sounds, count);
+                        }
                         bfm_desktop_voice_room_score(p->voice, bfm_bedroom_score(p->bedroom));
                         bfm_desktop_voice_room_score_command(p->voice, bfm_bedroom_take_score_command(p->bedroom));
                         BfmRetryAudioEvent retry_audio = bfm_bedroom_retry_audio(p->bedroom);
@@ -845,8 +851,7 @@ static int play(Player *p, char *error, size_t size) {
                         struct BfmCableSound *slider=bfm_bedroom_slider(p->bedroom,&slider_event);
                         bfm_desktop_voice_slider(p->voice,slider,slider_event);
                         bfm_desktop_voice_landing(p->voice, bfm_bedroom_landing(p->bedroom));
-                        const BfmBedroomSound *sounds;
-                        size_t count = bfm_bedroom_take_effects(p->bedroom, &sounds);
+                        count = bfm_bedroom_take_effects(p->bedroom, &sounds);
                         bfm_desktop_voice_room_effects(p->voice, sounds, count);
                         unsigned generation;
                         struct ForestVoice *voice = bfm_bedroom_voice(p->bedroom, &generation);

@@ -45,6 +45,14 @@ int bfm_forest_strike_effects_queue_impact(BfmForestStrikeEffects *effects, cons
     return 0;
 }
 
+int bfm_forest_strike_effects_queue_number(BfmForestStrikeEffects *effects, const uint8_t *palette,
+                                          const int16_t contact[3], uint16_t amount)
+{
+    if (!effects || !palette || !contact) return 0;
+    BfmForestStrikeEffect *slot = allocate(effects, BFM_STRIKE_NUMBER);
+    return !slot || bfm_forest_damage_digits_start_data(&slot->number, palette, contact, amount);
+}
+
 int bfm_forest_strike_effects_queue_hurt(BfmForestStrikeEffects *effects, const BfmForestField *field,
                                          const int16_t player[3], uint16_t amount)
 {
@@ -122,7 +130,8 @@ unsigned bfm_forest_strike_step_shared(BfmForestStrikeEffects *effects, const in
                 if (!run) continue;
                 bfm_forest_damage_digits_scatter(&slot->number, bfm_gameplay_random(run));
             }
-            if (!slot->fresh) bfm_forest_damage_digits_advance(&slot->number);
+            /* An issued zero draws no glyphs but holds its slot for the same lifetime. */
+            if (!slot->fresh) ++slot->number.age;
             count += bfm_forest_damage_digits_project(&slot->number, camera, cards + count);
             if (bfm_forest_damage_digits_last(&slot->number)) slot->kind = BFM_STRIKE_EMPTY;
             break;

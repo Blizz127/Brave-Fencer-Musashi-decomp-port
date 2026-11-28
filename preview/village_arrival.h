@@ -48,6 +48,7 @@ int bfm_village_arrival_take_illness_voice_stop(BfmVillageArrival *arrival, unsi
  * optical, effect and score requests on the field that produced them. */
 void bfm_village_arrival_mine_optical(BfmVillageArrival *arrival, int busy);
 BfmNightmareTransitionEvent bfm_village_arrival_mine_exit_event(const BfmVillageArrival *arrival);
+int bfm_village_arrival_misteria_passage(const BfmVillageArrival *arrival);
 int bfm_village_arrival_award_cue(const BfmVillageArrival *arrival);
 void bfm_village_arrival_woods_score_applied(BfmVillageArrival *arrival, unsigned selector);
 unsigned bfm_village_arrival_woods_score_selector(const BfmVillageArrival *a);

@@ -35,6 +35,8 @@ int bfm_forest_strike_effects_queue(BfmForestStrikeEffects *effects, const BfmFo
 int bfm_forest_strike_effects_queue_impact(BfmForestStrikeEffects *effects, const BfmForestImpactArt *art,
                                           const int16_t contact[3], const int16_t normal[3],
                                           const int32_t eye[3]);
+int bfm_forest_strike_effects_queue_number(BfmForestStrikeEffects *effects, const uint8_t *palette,
+                                          const int16_t contact[3], uint16_t amount);
 int bfm_forest_strike_effects_queue_hurt(BfmForestStrikeEffects *effects, const BfmForestField *field,
                                          const int16_t player[3], uint16_t amount);
 /* A room may share the ascending field effect pool with mounted room effects.

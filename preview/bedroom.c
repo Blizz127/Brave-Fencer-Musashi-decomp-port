@@ -115,12 +115,13 @@ struct BfmBedroom {
     const uint8_t *nightmare_exit;
     int recovery_frame_submitted, mounted_recovery_score, release_room_effects;
     uint16_t mine_effects_closed_in;
+    int mine_door_controls;
     RecoveredStreet recovered_exterior;
     BfmNightmareTransition recovery_transition;
     GrillinExterior pending_exterior;
     uint32_t (*frozen_recovery)[320], (*field_item_background)[320];
     BfmBedroomEffects *nightmare_effects, *box_effects, *illness_effects, *mine_effects, *switchback_effects;
-    BfmBedroomEffects *shaft_effects, *lake_effects;
+    BfmBedroomEffects *shaft_effects, *lake_effects, *misteria_effects;
     BfmBedroomEffects *effects, *knock, *shrink_sound, *bakery_effects;
     BfmBedroomEffects *forest_bank_effects, *maze_guide_effects, *valley_effects;
     uint32_t room_sound_group;
@@ -157,7 +158,7 @@ static void queue_mounted_effect(BfmBedroom *room, BfmBedroomEffects *effects,
     room->sounds[room->sound_count++] = (BfmBedroomSound){effects, command, bank};
 }
 
-static BfmBedroomEffects *shaft_or_lake_effects(BfmBedroom *room, uint16_t mounted)
+static BfmBedroomEffects *mine_area_effects(BfmBedroom *room, uint16_t mounted)
 {
     if (mounted == 0x3045) {
         if (!room->shaft_effects) room->shaft_effects = bfm_mine_shaft_effects_load(room->disc);
@@ -167,14 +168,31 @@ static BfmBedroomEffects *shaft_or_lake_effects(BfmBedroom *room, uint16_t mount
         if (!room->lake_effects) room->lake_effects = bfm_mine_lake_effects_load(room->disc);
         return room->lake_effects;
     }
+    if (mounted == 0x3047) {
+        if (!room->misteria_effects) room->misteria_effects = bfm_misteria_effects_load(room->disc);
+        return room->misteria_effects;
+    }
     return NULL;
+}
+
+static BfmRoomSoundBank lake_or_garden_bank(uint16_t mounted)
+{
+    return mounted == 0x3047 ? BFM_ROOM_MISTERIA_BANK : BFM_ROOM_MINE_LAKE_BANK;
 }
 
 static int reopen_mine_effects(BfmBedroom *room, uint16_t mounted)
 {
     uint16_t source = room->mine_effects_closed_in;
+    if ((source == 0x3046 && mounted == 0x3047) || (source == 0x3047 && mounted == 0x3046)) {
+        BfmBedroomEffects *effects = mine_area_effects(room, mounted);
+        if (!effects) return 0;
+        room->mine_effects_closed_in = 0;
+        queue_mounted_effect(room, effects, lake_or_garden_bank(mounted), BFM_MINE_DOOR_OPEN);
+        room->mine_door_controls = 1;
+        return 1;
+    }
     if (((source == 0x3045 && mounted == 0x3046) || (source == 0x3046 && mounted == 0x3045)) &&
-        !shaft_or_lake_effects(room, mounted)) return 0;
+        !mine_area_effects(room, mounted)) return 0;
     if ((source == 0x1052 && mounted == 0x3043) || (source == 0x3043 && mounted == 0x1052) ||
         (source >= 0x3043 && source <= 0x3046 && mounted >= 0x3043 && mounted <= 0x3046 &&
          (mounted == source + 1 || mounted == source - 1)))
@@ -206,9 +224,11 @@ static int queue_mine_lake_sounds(BfmBedroom *room)
     unsigned events[BFM_MINE_LAKE_SOUNDS];
     unsigned count = bfm_village_arrival_take_lake_sounds(room->village, events);
     if (!count || room->mine_effects_closed_in) return 1;
-    if (!shaft_or_lake_effects(room, 0x3046)) return 0;
+    uint16_t mounted = bfm_village_arrival_room(room->village);
+    BfmBedroomEffects *effects = mine_area_effects(room, mounted);
+    if (!effects) return 0;
     for (unsigned i = 0; i < count; ++i)
-        queue_mounted_effect(room, room->lake_effects, BFM_ROOM_MINE_LAKE_BANK, events[i]);
+        queue_mounted_effect(room, effects, lake_or_garden_bank(mounted), events[i]);
     return 1;
 }
 
@@ -320,6 +340,7 @@ void bfm_bedroom_free(BfmBedroom *room)
     bfm_bedroom_effects_free(room->switchback_effects);
     bfm_bedroom_effects_free(room->shaft_effects);
     bfm_bedroom_effects_free(room->lake_effects);
+    bfm_bedroom_effects_free(room->misteria_effects);
     for (unsigned i = 0; i < sizeof room->scores / sizeof *room->scores; ++i)
         bfm_forest_score_free(room->scores[i]);
     bfm_forest_message_free(room->message);
@@ -1304,8 +1325,17 @@ static int village_step(BfmBedroom *room, int confirm_edge, int reveal_edge, int
         queue_mounted_effect(room, NULL, BFM_ROOM_ACTIVE_BANKS, 0x10000u + 2285);
         break;
     case BFM_NIGHTMARE_RELEASE_ROOM_AUDIO:
-        room->release_room_effects = 1;
-        room->sound_count = 0;
+        if (bfm_village_arrival_misteria_passage(room->village)) {
+            BfmBedroomEffects *effects = mine_area_effects(room, mounted);
+            if (!effects) return 0;
+            BfmRoomSoundBank bank = lake_or_garden_bank(mounted);
+            queue_mounted_effect(room, effects, bank, BFM_MINE_LAKE_FADE_EFFECTS);
+            queue_mounted_effect(room, effects, bank, BFM_MINE_DOOR_CLOSE);
+            room->mine_door_controls = 1;
+        } else {
+            room->release_room_effects = 1;
+            room->sound_count = 0;
+        }
         room->mine_effects_closed_in = mounted;
         break;
     default:
@@ -1378,7 +1408,7 @@ static int village_step(BfmBedroom *room, int confirm_edge, int reveal_edge, int
     unsigned shaft_events[BFM_MINE_SHAFT_SOUNDS];
     unsigned shaft_count = bfm_village_arrival_take_shaft_sounds(room->village, shaft_events);
     if (shaft_count && !room->mine_effects_closed_in) {
-        if (!shaft_or_lake_effects(room, 0x3045)) return 0;
+        if (!mine_area_effects(room, 0x3045)) return 0;
         for (unsigned i = 0; i < shaft_count; ++i)
             queue_mounted_effect(room, room->shaft_effects, BFM_ROOM_MINE_SHAFT_BANK, shaft_events[i]);
     }
@@ -1579,6 +1609,7 @@ static int step_bedroom_field(BfmBedroom *room, int confirm_edge, int reveal_edg
 {
     room->sound_count = 0;
     room->sounds_taken = 0;
+    room->mine_door_controls = 0;
     room->slider_event = 0;
     room->retry_audio = BFM_RETRY_AUDIO_NONE;
     if (room->nightmare) {
@@ -1970,6 +2001,11 @@ BfmBedroomEffects *bfm_bedroom_effect(const BfmBedroom *room, unsigned *command)
     const BfmBedroomSound *last = room->sound_count ? &room->sounds[room->sound_count-1] : NULL;
     *command = last ? last->command : 0;
     return last ? last->effects : room->effects;
+}
+
+int bfm_bedroom_mine_door_controls(const BfmBedroom *room)
+{
+    return room && room->mine_door_controls;
 }
 
 int bfm_bedroom_take_effect_release(BfmBedroom *room)

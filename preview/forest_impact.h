@@ -22,6 +22,8 @@ typedef struct {
     BfmForestTransform face;
     int16_t strip_rotation[3][3];
     unsigned cell;
+    /* Optional display matrix borrowed from the room for the strip sprite. */
+    const BfmForestTransform *strip_transform;
 } BfmForestImpact;
 
 /* Decode the field effect's packed Q12 contact normal into its pointing angles. */

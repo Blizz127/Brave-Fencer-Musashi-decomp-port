@@ -30,6 +30,8 @@ typedef struct {
     int height_scale, height_delta;
     unsigned age;
     int active;
+    /* Use the mine field's effect-pool schedule and sprite depth ordering. */
+    int mine_field;
 } BfmForestWaterEffect;
 
 /* Decode the two mounted sprite records. The terrain renderer owns the VRAM
@@ -46,6 +48,10 @@ int bfm_forest_water_effect_load_cells(BfmForestWaterEffect *effect,
 int bfm_forest_water_effect_begin(BfmForestWaterEffect *effect,
                                  const int16_t xyz[3], const int32_t eye[3],
                                  BfmGameplayRun *run);
+/* In the mine the column and ring use the contact, but the children are
+ * allocated after the first sink and face the presented camera from there. */
+int bfm_forest_water_effect_begin_mine(BfmForestWaterEffect *effect, const int16_t contact[3],
+    const int16_t sinking_foot[3], const int32_t eye[3], BfmGameplayRun *run);
 void bfm_forest_water_effect_tick(BfmForestWaterEffect *effect);
 
 /* Append in effect order. Clipped geometry uses no space in the output. */

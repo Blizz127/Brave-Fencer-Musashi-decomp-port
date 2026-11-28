@@ -15,6 +15,10 @@ ForestVoice *bfm_bedroom_voice_load(const MusashiDiscMedia *disc);
 ForestVoice *bfm_mine_gate_voice_load(const MusashiDiscMedia *disc);
 ForestVoice *bfm_inn_voice_load(const MusashiDiscMedia *disc);
 int bfm_forest_voice_request(ForestVoice *voice, unsigned bank, unsigned cue);
+/* Route a mounted garden message's voice request on the game thread. Keep the
+ * active handle on a successful bank change and preserve it on failure. */
+int bfm_misteria_voice_request(ForestVoice **voice, const MusashiDiscMedia *disc,
+                               unsigned bank, unsigned cue);
 /* Advance once per two NTSC fields, before the forest script checks status. */
 void bfm_forest_voice_step(ForestVoice *voice);
 unsigned bfm_forest_voice_status(const ForestVoice *voice);

@@ -35,6 +35,12 @@ BfmWoodsCasterMelee *bfm_valley_melee_open(const MusashiDiscMedia *disc,
 /* SC03/110 has its own mounted move and power tables. */
 BfmWoodsCasterMelee *bfm_mine_lake_melee_open(const MusashiDiscMedia *disc,
     const uint8_t *scene, size_t scene_bytes, const uint8_t *main, size_t main_bytes);
+/* SC03/108 supplies the mine corridor's ordinary move and power tables. */
+BfmWoodsCasterMelee *bfm_mine_corridor_melee_open(const MusashiDiscMedia *disc,
+    const uint8_t *scene, size_t scene_bytes, const uint8_t *main, size_t main_bytes);
+/* SC03/111 binds its ordinary Fusion and Lumina attacks to the garden tables. */
+BfmWoodsCasterMelee *bfm_misteria_melee_open(const MusashiDiscMedia *disc,
+    const uint8_t *scene, size_t scene_bytes, const uint8_t *main, size_t main_bytes);
 /* Mount Twinpeak's ordinary Fusion and Lumina slots for field-script input. */
 BfmWoodsCasterMelee *bfm_woods_twinpeak_melee_open(const MusashiDiscMedia *disc,
     const uint8_t *scene, size_t scene_bytes, const uint8_t *main, size_t main_bytes);

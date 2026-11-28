@@ -58,6 +58,11 @@ BfmWoodsPlayerHit *bfm_woods_player_hit_open_palette(const MusashiDiscMedia *dis
 BfmWoodsPlayerHit *bfm_woods_player_hit_open(const MusashiDiscMedia *disc,
                                   const uint8_t *scene, size_t bytes);
 void bfm_woods_player_hit_free(BfmWoodsPlayerHit *hit);
+/* Advance the existing damage number while only room effects are running. */
+void bfm_woods_player_hit_advance_digits(BfmWoodsPlayerHit *hit);
+/* On an accepted jump, keep at most the ordinary airborne protection time. */
+void bfm_woods_player_hit_jump_started(BfmWoodsPlayerHit *hit);
+
 /* Poll on an enabled field update. Scripted control can allow an injury
  * before it allows the zero-HP inventory/defeat check. The room passes its
  * separately latched item restriction to bfm_woods_revive_prepare. */

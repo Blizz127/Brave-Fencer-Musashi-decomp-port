@@ -82,6 +82,30 @@ int bfm_forest_voice_request(ForestVoice *v, unsigned bank, unsigned cue)
     return 1;
 }
 
+int bfm_misteria_voice_request(ForestVoice **voice, const MusashiDiscMedia *disc,
+                               unsigned bank, unsigned cue)
+{
+    if (!voice || !disc || (bank != 1 && bank != 3)) return 0;
+    BfmDiscVoiceArchive archive = bank == 1 ? BFM_VOICE_ST02 : BFM_VOICE_ST03;
+    ForestVoice *active = *voice;
+    if (active && active->archive == archive)
+        return bfm_forest_voice_request(active, bank, cue);
+
+    ForestVoice *requested = load_voice(disc, archive);
+    if (!bfm_forest_voice_request(requested, bank, cue)) {
+        bfm_forest_voice_free(requested);
+        return 0;
+    }
+    if (!active) {
+        *voice = requested;
+        return 1;
+    }
+    bfm_disc_voice_free(active->source);
+    *active = *requested;
+    free(requested);
+    return 1;
+}
+
 void bfm_forest_voice_step(ForestVoice *v)
 {
     if (!v || v->status == BFM_FOREST_VOICE_IDLE) return;

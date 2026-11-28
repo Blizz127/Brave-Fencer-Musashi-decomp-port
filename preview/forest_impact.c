@@ -254,7 +254,9 @@ unsigned bfm_forest_impact_strip_project(const BfmForestImpact *impact,
 {
     if (impact->cell >= impact->strip.count) return 0;
     const uint8_t *d = impact->strip.descriptor;
-    if (!impact_strip_project(impact->strip_rotation, impact->origin, camera,
+    const BfmForestTransform *display = impact->strip_transform;
+    if (!impact_strip_project(display ? display->rotation : impact->strip_rotation,
+                              display ? display->translation : impact->origin, camera,
                               s16le(d + 8), s16le(d + 10), d[2], d[3], card)) return 0;
     material(card, &impact->strip, impact->cell, 23, 0);
     return 1;

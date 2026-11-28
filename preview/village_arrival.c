@@ -59,7 +59,7 @@ typedef struct {
     BfmNightmareTransition wipe;
     enum { EXIT_WALK, MOUNT_RECEIVER, HOLD_PAGE, REVEAL_FIELD, MINE_STATION, MINE_RELEASED } phase;
     const uint8_t *mine_station;
-    int keep_mine_score;
+    int keep_mine_score, misteria_passage;
     uint32_t page[240][320];
     int submitted;
     unsigned reveal_updates, mount_wait;
@@ -780,7 +780,8 @@ static int step_woods_crossing(BfmVillageArrival *a, BfmGameplayRun *run, BfmFie
 int bfm_village_arrival_woods_playtime_paused(const BfmVillageArrival *a)
 {
     return a && (a->crossing ||
-                 (a->illness_lower && bfm_village_illness_lower_bag_active(a->illness_lower)));
+                 (a->illness_lower && bfm_village_illness_lower_bag_active(a->illness_lower)) ||
+                 bfm_village_mine_bag_active(a->mine));
 }
 
 void bfm_village_arrival_submit_woods_crossing(BfmVillageArrival *a, const uint32_t submitted[240][320],
@@ -834,12 +835,14 @@ static int step_illness_street(BfmVillageArrival *a, BfmGameplayRun *run, BfmFie
 struct ForestVoice *bfm_village_arrival_illness_voice(const BfmVillageArrival *a, unsigned *generation)
 {
     unsigned current;
+    if (a && a->mine) return bfm_village_mine_voice(a->mine, generation);
     return a && a->illness_lower
         ? bfm_village_illness_lower_voice(a->illness_lower, generation ? generation : &current) : NULL;
 }
 
 int bfm_village_arrival_take_illness_voice_stop(BfmVillageArrival *a, unsigned *generation)
 {
+    if (a && a->mine) return bfm_village_mine_take_voice_stop(a->mine, generation);
     return a && a->illness_lower && bfm_village_illness_lower_take_voice_stop(a->illness_lower, generation);
 }
 
@@ -851,6 +854,11 @@ void bfm_village_arrival_mine_optical(BfmVillageArrival *a, int busy)
 BfmNightmareTransitionEvent bfm_village_arrival_mine_exit_event(const BfmVillageArrival *a)
 {
     return a ? a->mine_exit_event : BFM_NIGHTMARE_TRANSITION_NONE;
+}
+
+int bfm_village_arrival_misteria_passage(const BfmVillageArrival *a)
+{
+    return a && a->crossing && a->crossing->misteria_passage;
 }
 
 static void collect_wheel_sound(void *context, unsigned command, unsigned value, unsigned channel)
@@ -872,7 +880,8 @@ static void collect_shaft_sound(void *context, unsigned command, unsigned value)
 static void collect_lake_sound(void *context, unsigned command, unsigned value)
 {
     BfmVillageArrival *a = context;
-    unsigned event = bfm_mine_lake_sound_event(command, value);
+    unsigned event = bfm_village_mine_entrance_room(a->mine) == 0x3047 ?
+        command : bfm_mine_lake_sound_event(command, value);
     if (event && a->lake_event_count < BFM_MINE_LAKE_SOUNDS)
         a->lake_events[a->lake_event_count++] = event;
 }
@@ -881,12 +890,13 @@ static int step_mine_actors(BfmVillageArrival *a, BfmGameplayRun *run, BfmFieldI
 {
     if (a->illness_lower) return step_illness_street(a, run, input);
     bfm_village_mine_entrance_set_lake_exit(a->mine, 1);
+    bfm_village_mine_entrance_set_garden_exit(a->mine, 1);
     bfm_village_mine_entrance_set_wheel_sound(a->mine, collect_wheel_sound, a);
     bfm_village_mine_entrance_set_shaft_sound(a->mine, collect_shaft_sound, a);
     bfm_village_mine_entrance_set_lake_sound(a->mine, collect_lake_sound, a);
     int ok = departure ? bfm_village_mine_entrance_step_departure(a->mine, run, a->scene_tick) :
                          bfm_village_mine_entrance_step(a->mine, run, input, a->scene_tick);
-    if (ok) ++a->scene_tick;
+    if (ok && !bfm_village_mine_bag_serviced(a->mine)) ++a->scene_tick;
     return ok;
 }
 
@@ -906,12 +916,15 @@ static int step_mine_passage(BfmVillageArrival *a, BfmGameplayRun *run, BfmField
                      (mounted == 0x3045 &&
                       (target == UINT32_C(0x00013044) || target == UINT32_C(0x00003046))) ||
                      (mounted == 0x3046 && target == UINT32_C(0x00013045));
-        if (!inside && !(mounted == 0x3043 && target == UINT32_C(0x000f1052)) &&
+        int garden_door = (mounted == 0x3046 && target == UINT32_C(0x00003047)) ||
+                          (mounted == 0x3047 && target == UINT32_C(0x00013046));
+        if (!garden_door && !inside && !(mounted == 0x3043 && target == UINT32_C(0x000f1052)) &&
             !(mounted == 0x1052 && target == UINT32_C(0x02003043))) return 1;
         c = open_woods_crossing(a->disc);
         if (!c) return 0;
         c->mine_station = door;
         c->keep_mine_score = inside;
+        c->misteria_passage = garden_door;
         bfm_nightmare_transition_begin_departure(&c->wipe);
         a->crossing = c;
         return 1;
@@ -925,7 +938,7 @@ static int step_mine_passage(BfmVillageArrival *a, BfmGameplayRun *run, BfmField
          * curtain can still be visible. Until then the script owns the foot. */
         const BfmVillagePlayer *player = bfm_village_mine_entrance_player(a->mine);
         unsigned room = bfm_village_mine_entrance_room(a->mine);
-        int pad_released = player && player->controlled && (room == 0x3045 || room == 0x3046);
+        int pad_released = player && player->controlled && (room == 0x3045 || room == 0x3046 || room == 0x3047);
         if (!step_mine_actors(a, run, pad_released ? field : (BfmFieldInput){0}, 0)) return 0;
         if (bfm_nightmare_transition_live(&c->wipe)) {
             free(c);
@@ -1362,7 +1375,8 @@ int bfm_village_arrival_field_score(const BfmVillageArrival *a, unsigned village
         if (a->crossing && !a->crossing->keep_mine_score &&
                            (a->crossing->phase == MINE_RELEASED || a->crossing->phase == MOUNT_RECEIVER ||
                             a->crossing->phase == HOLD_PAGE)) return -1;
-        return a->mine ? 0x49 : 0x27;
+        if (!a->mine) return 0x27;
+        return bfm_village_mine_entrance_room(a->mine) == 0x3047 ? 0x4a : 0x49;
     }
     unsigned track = bfm_village_arrival_woods_score_selector(a);
     if (!track && a && a->box) return -1;
@@ -1372,6 +1386,7 @@ int bfm_village_arrival_field_score(const BfmVillageArrival *a, unsigned village
 unsigned bfm_village_arrival_take_score_command(BfmVillageArrival *a)
 {
     if (!a) return 0;
+    if (a->mine) return bfm_village_mine_take_bag_score(a->mine);
     if (a->illness_lower) return bfm_village_illness_lower_take_score_command(a->illness_lower);
     return bfm_village_lower_take_score_command(a->lower);
 }
@@ -1537,6 +1552,7 @@ static void draw_actors(void *context, int depth)
 
 int bfm_village_arrival_menu_serviced(const BfmVillageArrival *a)
 {
+    if (a && a->mine) return bfm_village_mine_bag_serviced(a->mine);
     return a && a->illness_lower && bfm_village_illness_lower_menu_serviced(a->illness_lower);
 }
 

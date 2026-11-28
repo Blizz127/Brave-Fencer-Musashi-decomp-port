@@ -32,6 +32,8 @@ void bfm_village_mine_entrance_set_lake_sound(BfmVillageMineEntrance *mine,
     BfmMineLakeSound callback, void *context);
 /* Lower shaft exit admission follows the installed receiver. */
 void bfm_village_mine_entrance_set_lake_exit(BfmVillageMineEntrance *mine, int enabled);
+/* Admit the western lake door when its numbered garden receiver is available. */
+void bfm_village_mine_entrance_set_garden_exit(BfmVillageMineEntrance *mine, int enabled);
 BfmRetryScreen *bfm_village_mine_entrance_retry(const BfmVillageMineEntrance *mine);
 int bfm_village_mine_entrance_prepare_recovery(const BfmVillageMineEntrance *mine,
     const MusashiDiscMedia *disc, const BfmGameplayRun *run, BfmBedroomEntry *entry);
@@ -39,6 +41,11 @@ int bfm_village_mine_entrance_step_retry_world(BfmVillageMineEntrance *mine, Bfm
     unsigned actor_tick, BfmFieldInput input);
 int bfm_village_mine_entrance_draw_retry(BfmVillageMineEntrance *mine, const BfmForestHud *hud,
     uint32_t pixels[240][320]);
+struct ForestVoice *bfm_village_mine_voice(const BfmVillageMineEntrance *mine, unsigned *generation);
+int bfm_village_mine_take_voice_stop(BfmVillageMineEntrance *mine, unsigned *generation);
+int bfm_village_mine_bag_active(const BfmVillageMineEntrance *mine);
+int bfm_village_mine_bag_serviced(const BfmVillageMineEntrance *mine);
+unsigned bfm_village_mine_take_bag_score(BfmVillageMineEntrance *mine);
 int bfm_village_mine_entrance_rider(const BfmVillageMineEntrance *mine);
 uint16_t bfm_village_mine_entrance_room(const BfmVillageMineEntrance *mine);
 const BfmVillagePlayer *bfm_village_mine_entrance_player(const BfmVillageMineEntrance *mine);

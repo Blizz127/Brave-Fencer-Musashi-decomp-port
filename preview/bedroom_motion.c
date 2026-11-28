@@ -533,6 +533,27 @@ int bfm_bedroom_motion_reenter_stance(BfmBedroomMotion *m, int tired)
     return 1;
 }
 
+int bfm_bedroom_motion_field_charge(BfmBedroomMotion *motion, int entering, BfmBedroomPose *frame)
+{
+    if (!motion || !frame) return 0;
+    BfmBedroomMotion next = *motion;
+    next.frame.knock_contact = next.frame.body_contact = next.frame.finished = 0;
+    if (!advance(&next, &next.body, 1) || !advance(&next, &next.face, 0)) return 0;
+    if (entering) {
+        if (!pair(&next, 36, 29)) return 0;
+    } else if (next.body.boundary == STREAM_END && !select_body(&next, 37)) {
+        return 0;
+    }
+    next.frame.draw_current = 1;
+    next.frame.pitch = next.pitch;
+    next.activity = QUIET;
+    next.rest_phase = RESTING;
+    next.rest_cycles = 0;
+    *motion = next;
+    *frame = next.frame;
+    return 1;
+}
+
 int bfm_bedroom_motion_field_rest(BfmBedroomMotion *motion, BfmFieldRestPose phase,
                                   unsigned tick, BfmBedroomPose *frame)
 {
@@ -773,6 +794,17 @@ int bfm_bedroom_motion_external_face(BfmBedroomMotion *motion, unsigned slot,
     uint32_t prior = next.face.program;
     if (slot && !select_slot(&next,&next.face,next.face_bank,slot)) return 0;
     if ((!already_stepped || prior != next.face.program) && !advance(&next,&next.face,0)) return 0;
+    frame->face_word = next.frame.face_word;
+    *motion = next;
+    return 1;
+}
+
+int bfm_bedroom_motion_start_hurt_face(BfmBedroomMotion *motion, unsigned slot, BfmBedroomPose *frame)
+{
+    if (!motion || !frame || slot >= 35) return 0;
+    BfmBedroomMotion next = *motion;
+    if (!advance(&next, &next.face, 0) || !select_slot(&next, &next.face, next.face_bank, slot))
+        return 0;
     frame->face_word = next.frame.face_word;
     *motion = next;
     return 1;

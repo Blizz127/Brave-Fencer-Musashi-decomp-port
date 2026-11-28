@@ -192,6 +192,28 @@ add_executable(musashi_native_boot
     village_illness_mine_gate.c
     village_mine_entrance.c
     village_mine_lake.c
+    village_mine_3047.c
+    village_mine_3047_glow.c
+    village_mine_3047_orbits.c
+    village_mine_3047_view.c
+    village_mine_misteria.c
+    village_mine_misteria_award.c
+    village_misteria_chest.c
+    village_misteria_encounters.c
+    village_misteria_hurt.c
+    village_misteria_life.c
+    village_misteria_projectiles.c
+    village_misteria_ripples.c
+    village_misteria_sentries.c
+    village_misteria_sprite.c
+    village_misteria_swimmer_art.c
+    village_misteria_swimmer_reaction.c
+    village_misteria_swimmers.c
+    village_misteria_water.c
+    village_misteria_weapon.c
+    village_misteria_weapon_contact.c
+    village_mine_corridor_blade.c
+    village_mine_corridor_sparks.c
     village_mine_lake_rescue.c
     village_mine_lake_resident_art.c
     village_mine_lake_view.c

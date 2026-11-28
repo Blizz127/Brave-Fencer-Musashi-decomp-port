@@ -53,6 +53,16 @@ void bfm_woods_player_hit_free(BfmWoodsPlayerHit *hit)
     free(hit);
 }
 
+void bfm_woods_player_hit_advance_digits(BfmWoodsPlayerHit *hit)
+{
+    if (hit) bfm_forest_damage_digits_advance(&hit->digits);
+}
+
+void bfm_woods_player_hit_jump_started(BfmWoodsPlayerHit *hit)
+{
+    if (hit && hit->blink > 24) hit->blink = 24;
+}
+
 void bfm_woods_player_hit_blink(BfmWoodsPlayerHit *hit, unsigned fields)
 {
     hit->blink = fields;

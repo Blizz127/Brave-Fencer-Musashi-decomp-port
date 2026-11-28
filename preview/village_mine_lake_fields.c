@@ -12,8 +12,25 @@
 
 enum { CAPTIVES = 2, FIXTURES = 2, ROW_BYTES = 20 };
 static const uint32_t base = UINT32_C(0x80128158);
-static const uint32_t crystal_profile = UINT32_C(0x80185780);
-static const uint32_t fixture_model = UINT32_C(0x8019bf28);
+
+typedef struct {
+    uint32_t room, crystal_profile, accepted_hits, joints;
+    uint32_t fixture_model, resident_base_pointer;
+    unsigned captive_ids[CAPTIVES];
+} FieldRoom;
+
+static const FieldRoom lake = {
+    .room = UINT32_C(0x80185a50), .crystal_profile = UINT32_C(0x80185780),
+    .accepted_hits = UINT32_C(0x801857b4), .joints = UINT32_C(0x8019f528),
+    .fixture_model = UINT32_C(0x8019bf28), .resident_base_pointer = UINT32_C(0x8019fb3c),
+    .captive_ids = {21, 27}
+};
+
+static const FieldRoom misteria = {
+    .room = UINT32_C(0x80188ba8), .crystal_profile = UINT32_C(0x80188654),
+    .accepted_hits = UINT32_C(0x80188688), .joints = UINT32_C(0x801b6070),
+    .captive_ids = {32, 22}
+};
 
 typedef struct {
     unsigned id, member, pending_hit, parts, pose_count, pose_age;
@@ -48,9 +65,11 @@ static const uint8_t *mounted(const uint8_t *scene, size_t bytes, uint32_t addre
 }
 
 static int load_captive(LakeCaptive *c, const uint8_t *row, const uint8_t *params,
-                        const uint8_t *bounds, const uint8_t *hits, const uint8_t variables[256])
+                        const uint8_t *bounds, const uint8_t *hits, const uint8_t variables[256],
+                        const FieldRoom *layout)
 {
-    if (!params || (params[0] != 21 && params[0] != 27) || params[1] != 1) return 0;
+    if (!params || params[1] != 1 ||
+        (params[0] != layout->captive_ids[0] && params[0] != layout->captive_ids[1])) return 0;
     c->id = params[0];
     c->registered = &variables[58 + c->id];
     if (*c->registered) return 1;
@@ -71,16 +90,33 @@ static int load_captive(LakeCaptive *c, const uint8_t *row, const uint8_t *param
     return 1;
 }
 
-BfmVillageMineLakeFields *bfm_village_mine_lake_fields_open(const uint8_t *scene, size_t bytes,
-                                                            const uint8_t variables[256])
+static int load_rescue_profile(LakeCaptive *c, const uint8_t *scene, size_t bytes,
+                               const uint8_t *params)
+{
+    /* The US directory gives SC03 the global member range 178..317. */
+    const uint8_t *member = mounted(scene, bytes, UINT32_C(0x8018202c) +
+                                    2u * u16le(params + 2), 2);
+    if (!member || s16le(member) < 178 || s16le(member) >= 318) return 0;
+    c->member = (unsigned)s16le(member) - 178;
+    c->model_address = u32le(params + 4);
+    const size_t capacity = sizeof c->poses / sizeof c->poses[0];
+    const uint8_t *script = mounted(scene, bytes, u32le(params + 8), (capacity + 1) * 8);
+    if (!script) return 0;
+    while (c->pose_count < capacity && u32le(script + 8*c->pose_count)) ++c->pose_count;
+    if (!c->pose_count || u32le(script + 8*c->pose_count) ||
+        u32le(script + 8*c->pose_count + 4) != UINT16_MAX) return 0;
+    c->standing_script = script;
+    return 1;
+}
+
+static BfmVillageMineLakeFields *open_fields(const uint8_t *scene, size_t bytes,
+                                             const uint8_t variables[256], const FieldRoom *layout)
 {
     if (!scene || !variables || bytes > BFM_FIELD_SCENE_CAPACITY) return NULL;
-    const uint8_t *room = mounted(scene, bytes, UINT32_C(0x80185a50), 0xbc);
-    const uint8_t *profile = mounted(scene, bytes, crystal_profile, 12);
-    const uint8_t *hits = mounted(scene, bytes, UINT32_C(0x801857b4), 8);
+    const uint8_t *room = mounted(scene, bytes, layout->room, 0xbc);
+    const uint8_t *profile = mounted(scene, bytes, layout->crystal_profile, 12);
+    const uint8_t *hits = mounted(scene, bytes, layout->accepted_hits, 8);
     if (!room || !profile || !(u16le(profile + 2) & 0x1800) || !hits) return NULL;
-    const uint8_t *base_ptr = mounted(scene, bytes, UINT32_C(0x8019fb3c), 4);
-    if (!base_ptr) return NULL;
     const uint8_t *bounds = mounted(scene, bytes, u32le(profile + 8), 16);
     if (!bounds || u32le(bounds)) return NULL;
     uint32_t first = u32le(room + 0xb4), end = u32le(room + 0xb8);
@@ -89,7 +125,11 @@ BfmVillageMineLakeFields *bfm_village_mine_lake_fields_open(const uint8_t *scene
     if (!rows) return NULL;
     BfmVillageMineLakeFields *fields = calloc(1, sizeof *fields);
     if (!fields) return NULL;
-    fields->resource_base = u32le(base_ptr);
+    if (layout->resident_base_pointer) {
+        const uint8_t *base_ptr = mounted(scene, bytes, layout->resident_base_pointer, 4);
+        if (!base_ptr) goto fail;
+        fields->resource_base = u32le(base_ptr);
+    }
     unsigned captives = 0, fixtures = 0;
     size_t offset = 0;
     for (; offset < end - first; offset += ROW_BYTES) {
@@ -99,21 +139,9 @@ BfmVillageMineLakeFields *bfm_village_mine_lake_fields_open(const uint8_t *scene
         if (kind == 296) {
             const uint8_t *params = mounted(scene, bytes, u32le(row + 16), 16);
             if (captives == CAPTIVES ||
-                !load_captive(&fields->captives[captives], row, params, bounds, hits, variables)) goto fail;
+                !load_captive(&fields->captives[captives], row, params, bounds, hits, variables, layout)) goto fail;
             LakeCaptive *c = &fields->captives[captives];
-            /* The US directory gives SC03 the global member range 178..317. */
-            const uint8_t *member = mounted(scene, bytes, UINT32_C(0x8018202c) +
-                                            2u * u16le(params + 2), 2);
-            if (!member || s16le(member) < 178 || s16le(member) >= 318) goto fail;
-            c->member = (unsigned)s16le(member) - 178;
-            c->model_address = u32le(params + 4);
-            const size_t capacity = sizeof c->poses / sizeof c->poses[0];
-            const uint8_t *script = mounted(scene, bytes, u32le(params + 8), (capacity + 1) * 8);
-            if (!script) goto fail;
-            while (c->pose_count < capacity && u32le(script + 8*c->pose_count)) ++c->pose_count;
-            if (!c->pose_count || u32le(script + 8*c->pose_count) ||
-                u32le(script + 8*c->pose_count + 4) != UINT16_MAX) goto fail;
-            c->standing_script = script;
+            if (layout->resident_base_pointer && !load_rescue_profile(c, scene, bytes, params)) goto fail;
             ++captives;
         } else if (kind == 520) {
             if (fixtures == FIXTURES) goto fail;
@@ -122,20 +150,34 @@ BfmVillageMineLakeFields *bfm_village_mine_lake_fields_open(const uint8_t *scene
             bfm_forest_actor_root(u16le(row + 12) & 4095, xyz, &fields->fixtures[fixtures++]);
         }
     }
-    if (offset == end - first || captives != CAPTIVES || fixtures != FIXTURES ||
+    if (offset == end - first || captives != CAPTIVES || fixtures != (layout->fixture_model ? FIXTURES : 0u) ||
         fields->captives[0].id == fields->captives[1].id) goto fail;
     if (fields->captives[0].field.active || fields->captives[1].field.active) {
-        fields->glow = bfm_bincho_glow_art_load(scene, bytes, crystal_profile, UINT32_C(0x8019f528));
+        fields->glow = bfm_bincho_glow_art_load(scene, bytes, layout->crystal_profile, layout->joints);
         if (!fields->glow) goto fail;
     }
-    unsigned parts = 0;
-    fields->mesh = musashi_forest_player_mesh_from_table(scene, bytes, base, fixture_model, &parts);
-    if (!fields->mesh || parts != 1) goto fail;
-    bfm_forest_actor_root(0, (const int16_t[3]){0}, &fields->fixture_pose.local[0]);
+    if (layout->fixture_model) {
+        unsigned parts = 0;
+        fields->mesh = musashi_forest_player_mesh_from_table(scene, bytes, base, layout->fixture_model, &parts);
+        if (!fields->mesh || parts != 1) goto fail;
+        bfm_forest_actor_root(0, (const int16_t[3]){0}, &fields->fixture_pose.local[0]);
+    }
     return fields;
 fail:
     bfm_village_mine_lake_fields_free(fields);
     return NULL;
+}
+
+BfmVillageMineLakeFields *bfm_village_mine_lake_fields_open(const uint8_t *scene, size_t bytes,
+                                                            const uint8_t variables[256])
+{
+    return open_fields(scene, bytes, variables, &lake);
+}
+
+BfmVillageMineLakeFields *bfm_village_misteria_crystals_open(const uint8_t *scene, size_t bytes,
+                                                            const uint8_t variables[256])
+{
+    return open_fields(scene, bytes, variables, &misteria);
 }
 
 void bfm_village_mine_lake_fields_free(BfmVillageMineLakeFields *fields)
@@ -236,7 +278,7 @@ unsigned bfm_village_mine_lake_fields_blade(BfmVillageMineLakeFields *fields, un
         int16_t point[3];
         if (bfm_woods_lardwick_contact(&c->field, event, from, to, point, normal)) {
             memcpy(to, point, sizeof point);
-            c->pending_hit = event;
+            if (c->standing_script) c->pending_hit = event;
             id = c->id;
         }
     }
@@ -366,7 +408,7 @@ int bfm_village_mine_lake_fields_draw(void *context, BfmBedroomFigure *figure,
     const BfmVillageMineLakeFields *fields = context;
     if (!fields || !figure || !view) return 0;
     BfmForestActor fixture = {.mesh=fields->mesh, .pose=&fields->fixture_pose, .visible_parts=1};
-    for (unsigned i = 0; i < FIXTURES; ++i) {
+    for (unsigned i = 0; fields->mesh && i < FIXTURES; ++i) {
         fixture.root = &fields->fixtures[i];
         /* The lake fixtures darken the underlying geometry with blend mode 2. */
         if (!bfm_bedroom_figure_add_translucent(figure, view, &fixture, 2)) return 0;

@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "village_mine_entrance.h"
 #include "village_mine_props.h"
+#include "village_mine_3047.h"
+#include "village_misteria_encounters.h"
+#include "village_misteria_life.h"
+#include "field_forced_bag.h"
+#include "forest_voice.h"
 #include "village_mine_lake.h"
 #include "village_mine_lake_hurt.h"
 #include "village_mine_lake_rescue.h"
@@ -41,6 +46,15 @@ struct BfmVillageMineEntrance {
     BfmVillageMineWheels *wheels;
     MineShaft *shaft;
     BfmVillageMineLake *lake;
+    BfmVillageMine3047 *garden;
+    const MusashiDiscMedia *disc;
+    size_t scene_bytes;
+    ForestVoice *garden_voice;
+    unsigned voice_generation, stopped_generation;
+    BfmFieldForcedBag garden_bag;
+    BfmFieldItemMenuArt *garden_bag_art;
+    int bag_serviced, voice_stopped;
+    unsigned bag_score;
     BfmMineLakeRescue *rescue;
     BfmVillageFieldDefeat defeat;
     BfmMineLakeSound lake_sound;
@@ -104,6 +118,12 @@ void bfm_village_mine_entrance_set_lake_exit(BfmVillageMineEntrance *mine, int e
         bfm_village_motion_mine_shaft_lake_exit(mine->motion, enabled);
 }
 
+void bfm_village_mine_entrance_set_garden_exit(BfmVillageMineEntrance *mine, int enabled)
+{
+    if (mine && mine->lake)
+        bfm_village_motion_mine_lake_garden_exit(mine->motion, enabled);
+}
+
 uint16_t bfm_village_mine_entrance_room(const BfmVillageMineEntrance *mine)
 {
     return mine ? mine->room : 0;
@@ -117,10 +137,13 @@ const BfmVillageMotion *bfm_village_mine_entrance_departure(const BfmVillageMine
 void bfm_village_mine_entrance_free(BfmVillageMineEntrance *mine)
 {
     if (!mine) return;
+    bfm_forest_voice_free(mine->garden_voice);
+    bfm_field_item_menu_art_free(mine->garden_bag_art);
     bfm_forest_message_free(mine->window);
     bfm_forest_message_art_free(mine->art);
     bfm_mine_lake_rescue_free(mine->rescue);
-    if (mine->lake) bfm_village_mine_lake_free(mine->lake);
+    if (mine->garden) bfm_mine_3047_free(mine->garden);
+    else if (mine->lake) bfm_village_mine_lake_free(mine->lake);
     else {
         bfm_mine_lake_hurt_free(mine->hurt);
         bfm_village_mine_view_free(mine->view);
@@ -169,12 +192,14 @@ BfmVillageMineEntrance *bfm_village_mine_entrance_open_at(const MusashiDiscMedia
     int shaft = entry->scene_member == 109 &&
         (station == UINT32_C(0x00003045) || station == UINT32_C(0x00013045) ||
          station == UINT32_C(0x00ff3045));
-    int lake = entry->scene_member == 110 && station == UINT32_C(0x00003046);
-    if (!entrance && !corridor && !shaft && !lake) return NULL;
+    int lake = entry->scene_member == 110 &&
+        (station == UINT32_C(0x00003046) || station == UINT32_C(0x00013046));
+    int garden = entry->scene_member == 111 && station == UINT32_C(0x00003047);
+    if (!entrance && !corridor && !shaft && !lake && !garden) return NULL;
     BfmVillageMineEntrance *mine = calloc(1, sizeof *mine);
     if (!mine) return NULL;
     size_t bytes;
-    if (corridor || shaft || lake)
+    if (corridor || shaft || lake || garden)
         mine->scene = bfm_scene_unpack_pac0(disc, "SC03.CD", entry->scene_member,
             BFM_FIELD_SCENE_CAPACITY, BFM_FIELD_SCENE_CAPACITY, &bytes);
     else
@@ -184,6 +209,25 @@ BfmVillageMineEntrance *bfm_village_mine_entrance_open_at(const MusashiDiscMedia
     mine->save = &entry->state;
     mine->tiles = tiles;
     mine->orb = mine->save->progress[0x48];
+    if (garden) {
+        mine->age = world_tick;
+        mine->motion = bfm_village_motion_mine_garden(mine->scene, bytes, main, main_bytes,
+            entry->state.destination[2], disc);
+        if (!mine->motion || !bfm_village_motion_mine_orb(mine->motion, mine->orb, tiles))
+            goto fail;
+        mine->disc = disc;
+        mine->main = main;
+        mine->main_bytes = main_bytes;
+        mine->scene_bytes = bytes;
+        mine->art = bfm_castle_message_art_load(disc, mine->scene, bytes, tiles, 0x5ce98);
+        if (!mine->art) goto fail;
+        mine->garden = bfm_mine_3047_open(disc, mine->scene, bytes, main, main_bytes,
+            tiles, mine->motion, mine->save, &mine->age);
+        if (!mine->garden) goto fail;
+        mine->view = bfm_mine_3047_view(mine->garden);
+        bfm_village_motion_woods_exit_script(mine->motion, 0);
+        return mine;
+    }
     if (lake) {
         mine->age = world_tick;
         mine->motion = bfm_village_motion_mine_lake(mine->scene, bytes, main, main_bytes,
@@ -289,6 +333,7 @@ fail:
 
 BfmRetryScreen *bfm_village_mine_entrance_retry(const BfmVillageMineEntrance *mine)
 {
+    if (mine && mine->garden) return bfm_misteria_life_retry(bfm_mine_3047_life(mine->garden));
     return mine ? bfm_mine_lake_hurt_retry(mine->hurt) : NULL;
 }
 
@@ -296,8 +341,11 @@ int bfm_village_mine_entrance_prepare_recovery(const BfmVillageMineEntrance *min
     const MusashiDiscMedia *disc, const BfmGameplayRun *run, BfmBedroomEntry *entry)
 {
     BfmSaveRecord restored;
-    return mine && bfm_mine_lake_hurt_restore(mine->hurt, run, &restored) &&
-           bfm_woods_restart_entry(disc, &restored, entry);
+    if (!mine) return 0;
+    int ready = mine->garden ?
+        bfm_misteria_life_restore(bfm_mine_3047_life(mine->garden), run, &restored) :
+        bfm_mine_lake_hurt_restore(mine->hurt, run, &restored);
+    return ready && bfm_woods_restart_entry(disc, &restored, entry);
 }
 
 static int step_switchback_actors(BfmVillageMineEntrance *mine, BfmGameplayRun *run,
@@ -330,16 +378,23 @@ int bfm_village_mine_entrance_step_retry_world(BfmVillageMineEntrance *mine, Bfm
     mine->age = actor_tick;
     unsigned commands[2];
     unsigned count = bfm_retry_screen_body_commands(retry, commands);
-    for (unsigned i = 0; mine->lake && mine->lake_sound && i < count; ++i)
+    for (unsigned i = 0; (mine->lake || mine->garden) && mine->lake_sound && i < count; ++i)
         mine->lake_sound(mine->lake_sound_context, commands[i], 0);
     if (!bfm_retry_screen_keep_world(retry)) return 1;
     if (mine->switchback) {
         if (!step_switchback_actors(mine, run, actor_tick, input.camera_pressed, 1)) return 0;
+    } else if (mine->garden) {
+        if (!bfm_mine_3047_actors_sounding(mine->garden, run, input, actor_tick, 0, 1,
+                mine->lake_sound, mine->lake_sound_context)) return 0;
     } else if (!bfm_village_mine_lake_actors(mine->lake, run, input.camera_pressed, actor_tick,
             mine->lake_sound, mine->lake_sound_context, 1)) return 0;
     const BfmVillageCamera *presented = bfm_village_mine_view_camera(mine->view);
     BfmForestCamera camera;
     if (!bfm_woods_effect_camera(bfm_village_mine_view_projection(mine->view), &camera)) return 0;
+    if (mine->garden) {
+        bfm_retry_screen_update_outgoing_view(retry, &camera, presented->target);
+        return 1;
+    }
     static const int16_t orbit_offset[3] = {0, -80, 0};
     bfm_retry_screen_update_field_orbit(retry, &camera, presented->radius, 227,
                                       mine->lake ? 2048 : presented->yaw, orbit_offset);
@@ -428,10 +483,88 @@ static int step_rescue(BfmVillageMineEntrance *mine, BfmGameplayRun *run)
     return 1;
 }
 
+int bfm_village_mine_bag_active(const BfmVillageMineEntrance *mine)
+{
+    return mine && mine->garden_bag.phase != BFM_BAG_IDLE;
+}
+
+int bfm_village_mine_bag_serviced(const BfmVillageMineEntrance *mine)
+{
+    return mine && mine->bag_serviced;
+}
+
+unsigned bfm_village_mine_take_bag_score(BfmVillageMineEntrance *mine)
+{
+    if (!mine) return 0;
+    unsigned command = mine->bag_score;
+    mine->bag_score = 0;
+    return command;
+}
+
+ForestVoice *bfm_village_mine_voice(const BfmVillageMineEntrance *mine, unsigned *generation)
+{
+    if (generation) *generation = mine ? mine->voice_generation : 0;
+    return mine ? mine->garden_voice : NULL;
+}
+
+int bfm_village_mine_take_voice_stop(BfmVillageMineEntrance *mine, unsigned *generation)
+{
+    if (!mine || !mine->voice_stopped || !generation) return 0;
+    *generation = mine->stopped_generation;
+    mine->voice_stopped = 0;
+    return 1;
+}
+
+static int step_garden_bag(BfmVillageMineEntrance *mine, BfmFieldInput input, BfmGameplayRun *run)
+{
+    unsigned commands[2];
+    if (mine->garden_bag.phase == BFM_BAG_OPEN && !mine->garden_bag.fields)
+        mine->bag_score = BFM_ROOM_MENU_DUCK;
+    int closed = bfm_field_forced_bag_step(&mine->garden_bag, input, mine->main,
+        mine->main_bytes, mine->save, run, commands);
+    if (mine->lake_sound)
+        for (unsigned i = 0; i < 2; ++i)
+            if (commands[i]) mine->lake_sound(mine->lake_sound_context, commands[i], 0);
+    if (!closed) return 1;
+    mine->bag_score = BFM_ROOM_MENU_RESTORE;
+    return bfm_misteria_encounters_inventory_closed(bfm_mine_3047_encounters(mine->garden));
+}
+
+static int garden_encounter_events(BfmVillageMineEntrance *mine)
+{
+    BfmMisteriaEncounters *encounters = bfm_mine_3047_encounters(mine->garden);
+    BfmMisteriaEncounterEvents events = bfm_misteria_encounters_take_events(encounters);
+    if (mine->lake_sound) {
+        if (events.sound) mine->lake_sound(mine->lake_sound_context, events.sound, 0);
+        if (events.second_sound) mine->lake_sound(mine->lake_sound_context, events.second_sound, 0);
+    }
+    if (events.voice_events & BFM_FOREST_VOICE_STOP) {
+        mine->stopped_generation = mine->voice_generation;
+        mine->voice_stopped = 1;
+        bfm_forest_voice_stop(mine->garden_voice);
+    }
+    if (events.voice_events & BFM_FOREST_VOICE_REQUEST) {
+        if (!bfm_misteria_voice_request(&mine->garden_voice, mine->disc,
+                events.voice_bank, events.voice_cue)) return 0;
+        ++mine->voice_generation;
+    }
+    if (bfm_misteria_encounters_take_inventory_request(encounters)) {
+        if (!mine->garden_bag_art)
+            mine->garden_bag_art = bfm_field_item_menu_art_open(mine->disc, mine->scene,
+                mine->scene_bytes, 0x5ce98, mine->main, mine->main_bytes, mine->tiles);
+        if (!mine->garden_bag_art) return 0;
+        bfm_field_forced_bag_begin(&mine->garden_bag);
+    }
+    return 1;
+}
+
 int bfm_village_mine_entrance_step(BfmVillageMineEntrance *mine, BfmGameplayRun *run,
                                    BfmFieldInput input, unsigned actor_tick)
 {
     if (!mine) return 0;
+    mine->bag_serviced = bfm_village_mine_bag_active(mine);
+    if (mine->bag_serviced) return step_garden_bag(mine, input, run);
+    if (mine->garden_voice) bfm_forest_voice_step(mine->garden_voice);
     const BfmVillagePlayer *p = bfm_village_mine_entrance_player(mine);
     BfmForestMessage *prior = mine->window;
     int using_box = mine->shaft && (mine->shaft->use.route || mine->shaft->cleanup);
@@ -442,7 +575,8 @@ int bfm_village_mine_entrance_step(BfmVillageMineEntrance *mine, BfmGameplayRun 
     }
     int rescuing = mine->lake && (bfm_village_mine_lake_rescue_busy(mine->lake) ||
                                   bfm_mine_lake_rescue_busy(mine->rescue));
-    int clock_running = !using_box && !rescuing && !mine->window && (p->controlled || bfm_village_motion_ingress_clock_running(mine->motion)) &&
+    int in_garden_event = mine->garden && bfm_misteria_encounters_talking(bfm_mine_3047_encounters(mine->garden));
+    int clock_running = !using_box && !rescuing && !in_garden_event && !mine->window && (p->controlled || bfm_village_motion_ingress_clock_running(mine->motion)) &&
                         !bfm_village_motion_transfer(mine->motion) &&
                         (mine->save->flags[127 / 8] & (1u << (127 % 8)));
     bfm_village_motion_mine_props(mine->motion, mine->props, actor_tick);
@@ -451,7 +585,10 @@ int bfm_village_mine_entrance_step(BfmVillageMineEntrance *mine, BfmGameplayRun 
     int locked = mine->switchback ? bfm_mine_lake_hurt_step(mine->hurt, run,
         prior ? (BfmFieldInput){0} : input, (unsigned)pad_yaw, actor_tick) : 0;
     if (locked < 0) return 0;
-    if (mine->lake) {
+    if (mine->garden) {
+        if (!bfm_mine_3047_player(mine->garden, run, prior ? (BfmFieldInput){0} : input,
+                actor_tick, !prior, mine->lake_sound, mine->lake_sound_context)) return 0;
+    } else if (mine->lake) {
         if (!bfm_village_mine_lake_player_scripted(mine->lake, run, input, pad_yaw, actor_tick,
                 mine->lake_sound, mine->lake_sound_context, bfm_mine_lake_rescue_drives_player(mine->rescue)))
             return 0;
@@ -460,7 +597,16 @@ int bfm_village_mine_entrance_step(BfmVillageMineEntrance *mine, BfmGameplayRun 
     } else if (!locked && !(mine->switchback && prior) &&
         !bfm_village_motion_step_mine_field(mine->motion, input.x, input.y, pad_yaw,
             input.cross_pressed, input.cross_held, run)) return 0;
-    if (bfm_mine_lake_hurt_defeated(mine->hurt)) {
+    if (mine->garden && bfm_mine_3047_defeated(mine->garden)) {
+        BfmForestMessage *notice = NULL;
+        BfmMisteriaLifeResult life = bfm_mine_3047_resolve(mine->garden, run, 0, &notice);
+        if (life == BFM_MISTERIA_LIFE_ERROR) return 0;
+        if (life == BFM_MISTERIA_RETRY)
+            return bfm_village_mine_entrance_step_retry_world(mine, run, actor_tick, input);
+        if (notice) mine->window = notice;
+        if (!bfm_mine_3047_player(mine->garden, run, (BfmFieldInput){0}, actor_tick,
+                0, mine->lake_sound, mine->lake_sound_context)) return 0;
+    } else if (bfm_mine_lake_hurt_defeated(mine->hurt)) {
         BfmForestMessage *notice = NULL;
         BfmMineLakeLife life = bfm_mine_lake_hurt_resolve(mine->hurt, run, &mine->defeat,
             bfm_village_mine_view_camera(mine->view), 0, &notice);
@@ -475,7 +621,11 @@ int bfm_village_mine_entrance_step(BfmVillageMineEntrance *mine, BfmGameplayRun 
         bfm_village_clock_step(mine->save, 0);
         bfm_field_rest_stamina(mine->save, 0);
     }
-    if (mine->switchback) {
+    if (mine->garden) {
+        if (!bfm_mine_3047_actors_sounding(mine->garden, run, input, actor_tick,
+                bfm_forest_voice_status(mine->garden_voice), 0, mine->lake_sound,
+                mine->lake_sound_context) || !garden_encounter_events(mine)) return 0;
+    } else if (mine->switchback) {
         if (!step_switchback_actors(mine, run, actor_tick, input.camera_pressed, 0)) return 0;
     } else if (mine->lake) {
         if (!bfm_village_mine_lake_actors(mine->lake, run, input.camera_pressed,
@@ -502,7 +652,7 @@ int bfm_village_mine_entrance_step(BfmVillageMineEntrance *mine, BfmGameplayRun 
             if (box_page) bfm_woods_box_use_close(&mine->shaft->use, frame->choices ? frame->answer : 0);
             else if (mine->rescue && bfm_mine_lake_rescue_window(mine->rescue, NULL)) {
                 if (!bfm_mine_lake_rescue_close(mine->rescue)) return 0;
-            } else if (!mine->hurt && !bfm_village_motion_end_read(mine->motion)) return 0;
+            } else if (!mine->hurt && !mine->garden && !bfm_village_motion_end_read(mine->motion)) return 0;
             bfm_forest_message_free(prior);
             mine->window = NULL;
         }
@@ -561,6 +711,14 @@ int bfm_village_mine_entrance_draw(BfmVillageMineEntrance *mine, uint32_t pixels
         return bfm_village_mine_view_draw_parts(mine->view, &root, &body, mine->save->flags,
             mine->age, visible, scale, pixels, draw_switchback, mine);
     }
+    if (mine->garden) {
+        BfmBedroomPose pose = p->pose;
+        unsigned visible = bfm_village_field_visible(&pose, mine->save->flags);
+        if (!bfm_mine_3047_body(mine->garden, &pose, &visible)) return 0;
+        if (bfm_village_mine_entrance_retry(mine)) visible = 0;
+        return bfm_village_mine_view_draw_parts(mine->view, &p->root, &pose, mine->save->flags,
+            mine->age, visible, scale, pixels, bfm_mine_3047_draw_actors, mine->garden);
+    }
     if (mine->lake)
         return bfm_village_mine_lake_draw(mine->lake, mine->age, scale, bfm_village_mine_entrance_retry(mine) != NULL, pixels);
     if (mine->shaft)
@@ -572,14 +730,17 @@ int bfm_village_mine_entrance_draw(BfmVillageMineEntrance *mine, uint32_t pixels
 
 const BfmForestMessageFrame *bfm_village_mine_entrance_page(const BfmVillageMineEntrance *mine)
 {
-    return mine && mine->window ? bfm_forest_message_frame(mine->window) : NULL;
+    if (mine && mine->window) return bfm_forest_message_frame(mine->window);
+    return mine && mine->garden ? bfm_misteria_encounters_page(bfm_mine_3047_encounters(mine->garden)) : NULL;
 }
 
 int bfm_village_mine_entrance_draw_window(const BfmVillageMineEntrance *mine, uint32_t pixels[240][320])
 {
     if (!mine || !pixels) return 0;
-    if (!mine->window) return 1;
-    const BfmForestMessageFrame *frame = bfm_forest_message_frame(mine->window);
+    if (mine->bag_serviced)
+        return bfm_field_forced_bag_draw(&mine->garden_bag, mine->garden_bag_art, mine->save, mine->tiles, pixels);
+    const BfmForestMessageFrame *frame = bfm_village_mine_entrance_page(mine);
+    if (!frame) return 1;
     const BfmBedroomRoot *speaker = NULL;
     if (mine->rescue && bfm_mine_lake_rescue_window(mine->rescue, &speaker) == BFM_LAKE_RESCUE_WINDOW_RESIDENT) {
         const BfmBedroomView *view = bfm_village_mine_view_projection(mine->view);

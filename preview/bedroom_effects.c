@@ -32,7 +32,21 @@ static const unsigned woods_actor_sounds[] = {
     BFM_WOODS_CRYSTAL_HIT_SOUND, BFM_WOODS_CRYSTAL_BREAK_SOUND,
     BFM_WOODS_RESCUE_DEPART_SOUND, BFM_WOODS_RESCUE_VANISH_SOUND
 };
+static const unsigned misteria_field_cues[] = {
+    0x406, 0x407, 0x41e, 0x42e, BFM_WOODS_WATER_ENTRY_SOUND, 0x5bf,
+    BFM_WOODS_TERRAIN_HIT_FIRST, 0x42b, BFM_WOODS_GUARD_SOUND,
+    BFM_FOREST_HIT_SOUND, BFM_WOODS_FUSION_FINISH_HIT_SOUND,
+    BFM_WOODS_HURT_SOUND, BFM_MINE_LAKE_RAISE_ITEM,
+    BFM_FOREST_SWING_SOUND, BFM_WOODS_FUSION_FOLLOWUP_SOUND, BFM_WOODS_LUMINA_SWING_SOUND
+};
+static const unsigned misteria_inventory_cues[] = {
+    0x467, 0x46d, 0x46b, BFM_FIELD_MENU_ROW_SOUND, 0x46c, BFM_FIELD_MENU_ERROR_SOUND,
+    BFM_FIELD_MENU_COMMIT_SOUND, 0x463, 0x464, 0x465
+};
 enum {
+    /* Three defeat sounds, the pickup, and both components of item healing. */
+    MISTERIA_CLIPS = sizeof misteria_field_cues / sizeof *misteria_field_cues +
+                     sizeof misteria_inventory_cues / sizeof *misteria_inventory_cues + 6,
     CLEFT_SWINGS = 9,
     CLEFT_ACTORS = CLEFT_SWINGS + sizeof woods_swings / sizeof *woods_swings,
     CLEFT_PICKUP = CLEFT_ACTORS + sizeof woods_actor_sounds / sizeof *woods_actor_sounds,
@@ -82,7 +96,7 @@ typedef struct {
 } MenuSequence;
 typedef struct {
     unsigned id;
-    int coalesce_pending;
+    int coalesce_pending, pickup_sequence;
     size_t frames, retrigger_frames;
     int16_t *mono;
     KeyedTone *tone;
@@ -99,10 +113,11 @@ typedef struct {
     Resampler resampler;
 } Playback;
 struct BfmBedroomEffects {
-    Clip clips[CLEFT_CLIPS];
+    Clip clips[CLEFT_CLIPS > MISTERIA_CLIPS ? CLEFT_CLIPS : MISTERIA_CLIPS];
     Playback playing[VOICES];
-    int replace_matching, menu_sequences, shaft, lake, switchback;
+    int replace_matching, menu_sequences, shaft, lake, switchback, misteria;
     unsigned sound_phase;
+    int mine_door_closed;
     unsigned terrain_aliases;
 };
 
@@ -448,7 +463,8 @@ static int prepare(const Sources *s, unsigned command, Clip *clip)
         int shoal = command == BFM_MINE_LAKE_SHOAL;
         if (!layer_open(s,d,&layers[count],rings,shoal)) goto done;
         if (shoal) layers[count].gain = half(s->volume+2*d[6])*127u >> 7;
-        layers[count].ntsc_fields = lake_rescue || shoal || s->key == 38 || d[8] == 32 || (d[8] & 0x80) ||
+        layers[count].ntsc_fields = lake_rescue || shoal || s->key == 38 || d[8] == 32 ||
+            (s->group == 7 && s->key == 43 && d[8] == 0) || (d[8] & 0x80) ||
             command == BFM_VALLEY_GATE_SLIDE_SOUND || half(layers[count].control) == 7 ||
             command == BFM_WOODS_CRYSTAL_BREAK_SOUND || command == BFM_WOODS_RESCUE_DEPART_SOUND ||
             command == BFM_WOODS_RESCUE_VANISH_SOUND ||
@@ -489,9 +505,19 @@ done:
     return result;
 }
 
+static int keep_fan_notes(const Sources *s, unsigned command, Layer notes[], unsigned count, Clip *clip);
+
 static int finish_sequence(const Sources *s, Layer notes[], unsigned count,
                            unsigned command, Clip *clip, BfmDecodedSpuSample *shared_instrument)
 {
+    if (clip->pickup_sequence) {
+        /* Both notes share one decoded sample, but each active sequence
+         * keeps its own layer state so a prior key can finish its release. */
+        if (!shared_instrument || count != 2 || notes[0].sequence_levels ||
+            !keep_fan_notes(s, command, notes, count, clip)) return 0;
+        *shared_instrument = (BfmDecodedSpuSample){0};
+        return 1;
+    }
     if (!s->menu_sequences && !transition_key_off_target(command))
         return render_layers(s, notes, count, command, clip);
 
@@ -519,7 +545,6 @@ static int finish_sequence(const Sources *s, Layer notes[], unsigned count,
 
 /* Fixed records hold an interval, an independent gate and a complete
  * instrument. A zero interval ends scheduling with the current note. */
-static int keep_fan_notes(const Sources *s, unsigned command, Layer notes[], unsigned count, Clip *clip);
 
 static int prepare_fixed_sequence(const Sources *s, unsigned command, const uint8_t track[12], Clip *clip)
 {
@@ -935,6 +960,29 @@ static int prepare_mine_lake(Sources *s, BfmBedroomEffects *e)
     return prepare_sequence(s, RESCUE_BP_ARPEGGIO, &e->clips[slot+1]);
 }
 
+static int prepare_misteria(Sources *s, BfmBedroomEffects *effects)
+{
+    if (s->group != 7 || s->key != 43 || !s->common) return 0;
+    size_t slot = 0;
+    for (size_t i = 0; i < sizeof misteria_field_cues / sizeof *misteria_field_cues; ++i) {
+        Clip *clip = &effects->clips[slot++];
+        clip->coalesce_pending = 1;
+        if (!prepare(s, misteria_field_cues[i], clip)) return 0;
+    }
+    /* Keep the common defeat phrases on their normal timebase. Inventory
+     * effects have a separate menu gain, applied to its healing sequences. */
+    if (!prepare_mine_collapse(s, &effects->clips[slot])) return 0;
+    slot += 3;
+    s->menu_sequences = effects->menu_sequences = 1;
+    effects->replace_matching = 1;
+    for (size_t i = 0; i < sizeof misteria_inventory_cues / sizeof *misteria_inventory_cues; ++i)
+        if (!prepare(s, misteria_inventory_cues[i], &effects->clips[slot++])) return 0;
+    effects->clips[slot].pickup_sequence = 1;
+    return prepare_sequence(s, BFM_WOODS_PICKUP_SOUND, &effects->clips[slot]) &&
+           prepare_sequence(s, RESCUE_BP_STRIKE, &effects->clips[slot + 1]) &&
+           prepare_sequence(s, HEAL_ARPEGGIO, &effects->clips[slot + 2]);
+}
+
 #include "village_mine_shaft_mixer.inc"
 
 static BfmBedroomEffects *forest_field_effects(const MusashiDiscMedia *disc, unsigned room,
@@ -969,6 +1017,10 @@ static BfmBedroomEffects *forest_field_effects(const MusashiDiscMedia *disc, uns
                     prepare_mine_loop(&s, BFM_MINE_WHEEL_LOOP, &effects->clips[2]) &&
                     prepare_mine_collapse(&s, &effects->clips[3]);
             effects->replace_matching = 1;
+        } else if (room == 0x3047) {
+            effects->misteria = 1;
+            s.common = bfm_archive_sound_bank_load(disc, "MAIN.CD", 2);
+            valid = prepare_misteria(&s, effects);
         } else if (room == 0x3046) {
             effects->lake = 1;
             s.common = bfm_archive_sound_bank_load(disc, "MAIN.CD", 2);
@@ -1008,6 +1060,11 @@ BfmBedroomEffects *bfm_maze_guide_effects_load(const MusashiDiscMedia *disc)
 BfmBedroomEffects *bfm_valley_effects_load(const MusashiDiscMedia *disc)
 {
     return forest_field_effects(disc, 0x302b, 31);
+}
+
+BfmBedroomEffects *bfm_misteria_effects_load(const MusashiDiscMedia *disc)
+{
+    return forest_field_effects(disc, 0x3047, 111);
 }
 
 BfmBedroomEffects *bfm_mine_lake_effects_load(const MusashiDiscMedia *disc)
@@ -1241,7 +1298,8 @@ void bfm_bedroom_effects_free(BfmBedroomEffects *e)
     for (unsigned i=0; i<sizeof e->clips/sizeof *e->clips; ++i) {
         Clip *clip = &e->clips[i];
         if (clip->tone) {
-            for (unsigned j = 0; j < clip->tone->count; ++j)
+            unsigned samples = clip->pickup_sequence ? 1 : clip->tone->count;
+            for (unsigned j = 0; j < samples; ++j)
                 bfm_spu_sample_free(&clip->tone->initial[j].sample);
             free(clip->tone);
         }
@@ -1263,7 +1321,7 @@ static void start_voice(Playback *p, const Clip *clip, unsigned command)
         memcpy(sequence->notes + sequence->count, sequence->notes,
                sequence->count * sizeof *sequence->notes);
     }
-    p->fan_pending = is_fan(command);
+    p->fan_pending = is_fan(command) || clip->pickup_sequence;
     if (clip->tone) memcpy(p->layers, clip->tone->initial, clip->tone->count * sizeof *p->layers);
 }
 
@@ -1384,7 +1442,16 @@ void bfm_bedroom_effects_stop(BfmBedroomEffects *effects)
 void bfm_bedroom_effects_start(BfmBedroomEffects *e, unsigned command)
 {
     if (!e || !command) return;
-    if (e->lake || e->switchback) {
+    if (e->lake || e->misteria) {
+        if (command == BFM_MINE_DOOR_CLOSE || command == BFM_MINE_DOOR_OPEN) {
+            e->mine_door_closed = command == BFM_MINE_DOOR_CLOSE;
+            return;
+        }
+        /* The mounted field cues need an open bank. Low controls and
+         * tagged key-offs still reach already allocated voices. */
+        if (e->mine_door_closed && command >= 0x100 && (command >> 16) != 1) return;
+    }
+    if (e->lake || e->switchback || e->misteria) {
         if (command == BFM_MINE_LAKE_FADE_EFFECTS) {
             fade_mine_effects(e);
             return;
@@ -1470,11 +1537,26 @@ void bfm_bedroom_effects_start(BfmBedroomEffects *e, unsigned command)
             for (unsigned j=0; j<VOICES; ++j) {
                 Playback *p = &e->playing[j];
                 if (p->clip && p->command == command &&
-                    !(p->clip->tone && p->layers[0].envelope.stage == BFM_SPU_ENVELOPE_RELEASE)) {
+                    (p->clip->pickup_sequence || !p->clip->tone ||
+                     p->layers[0].envelope.stage != BFM_SPU_ENVELOPE_RELEASE)) {
+                    if (e->clips[i].pickup_sequence) {
+                        if (p->fan_pending) return;
+                        p->command = 0;
+                        for (unsigned n = 0; n < p->clip->tone->count; ++n) {
+                            Layer *note = &p->layers[n];
+                            if (note->delay) note->done = 1;
+                            else bfm_spu_envelope_release(&note->envelope);
+                        }
+                        break;
+                    }
                     if (command == BFM_MINE_POLE_SOUND || e->clips[i].coalesce_pending) {
                         /* Pending requests share a key-on. After playback starts,
                          * the old note releases alongside the new onset. */
-                        if (!p->layers[0].phase) return;
+                        if (!p->layers[0].phase) {
+                            if (e->misteria && command == BFM_WOODS_FUSION_FOLLOWUP_SOUND)
+                                start_voice(p, p->clip, command);
+                            return;
+                        }
                         unsigned keys = e->lake && bfm_mine_lake_rescue_cue(command)
                             ? p->clip->tone->count : 1;
                         for (unsigned j = 0; j < keys; ++j) {
@@ -1552,7 +1634,7 @@ static void advance_menu_gain(Playback *p)
 void bfm_bedroom_effects_mix(BfmBedroomEffects *e, int16_t *stereo, size_t frames)
 {
     if (!e || !stereo) return;
-    if (!e->lake && !e->shaft && !e->menu_sequences && !e->switchback) {
+    if (!e->lake && !e->shaft && !e->menu_sequences && !e->switchback && !e->misteria) {
         mix_block(e, stereo, frames);
         return;
     }
@@ -1571,7 +1653,7 @@ void bfm_bedroom_effects_mix(BfmBedroomEffects *e, int16_t *stereo, size_t frame
                 e->playing[i].fan_pending = 0;
                 advance_menu_gain(&e->playing[i]);
                 step_wheel_level(&e->playing[i]);
-                if (e->lake || e->switchback) advance_mine_fade(&e->playing[i]);
+                if (e->lake || e->switchback || e->misteria) advance_mine_fade(&e->playing[i]);
             }
         }
     }

@@ -55,6 +55,8 @@ BfmBedroomEffects *bfm_woods_box_sound_load(const MusashiDiscMedia *disc);
 enum { BFM_FIELD_MENU_ROW_SOUND = 0x45a, BFM_FIELD_MENU_HEAL_SOUND = 0x45c,
        BFM_FIELD_MENU_ERROR_SOUND = 0x45f, BFM_FIELD_MENU_COMMIT_SOUND = 0x462 };
 enum { BFM_ROOM_MENU_DUCK = 20, BFM_ROOM_MENU_RESTORE = 21 };
+enum { BFM_MINE_DOOR_CLOSE = 29, BFM_MINE_DOOR_OPEN = 30 };
+BfmBedroomEffects *bfm_misteria_effects_load(const MusashiDiscMedia *disc);
 BfmBedroomEffects *bfm_village_illness_effects_load(const MusashiDiscMedia *disc);
 BfmBedroomEffects *bfm_village_knock_sound_load(const MusashiDiscMedia *disc);
 BfmBedroomEffects *bfm_forest_swing_sound_load(const MusashiDiscMedia *disc);

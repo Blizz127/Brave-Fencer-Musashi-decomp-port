@@ -30,7 +30,8 @@ enum {
     BFM_VILLAGE_SHOW_HUD = 8u, BFM_VILLAGE_RELEASE = 16u, BFM_VILLAGE_TRANSFER = 32u,
     BFM_VILLAGE_WELL_SOUND_EVENT = 64u, BFM_VILLAGE_WATER_RETURN = 128u,
     BFM_VILLAGE_WATER_SPLASH = 256u, BFM_VILLAGE_WATER_HIT = 512u,
-    BFM_VILLAGE_POLE_CATCH = 1024u /* First field of a successful mine grip. */
+    BFM_VILLAGE_POLE_CATCH = 1024u, /* First field of a successful mine grip. */
+    BFM_VILLAGE_JUMP_STARTED = 2048u
 };
 
 typedef struct {
@@ -81,7 +82,24 @@ BfmVillageMotion *bfm_village_motion_mine_shaft(const uint8_t *scene, size_t byt
     const uint8_t *main, size_t main_bytes, unsigned entrance, const MusashiDiscMedia *disc);
 BfmVillageMotion *bfm_village_motion_mine_lake(const uint8_t *scene, size_t bytes,
     const uint8_t *main, size_t main_bytes, unsigned entrance, const MusashiDiscMedia *disc);
-/* Enable the shaft's second numbered passage only when its lake receiver is installed. */
+BfmVillageMotion *bfm_village_motion_mine_garden(const uint8_t *scene, size_t bytes,
+    const uint8_t *main, size_t main_bytes, unsigned entrance, const MusashiDiscMedia *disc);
+/* Enable a deeper passage only after its receiving room has been installed. */
+void bfm_village_motion_mine_lake_garden_exit(BfmVillageMotion *motion, int enabled);
+struct BfmMine3047Orbits;
+/* Bind the previous platform transforms before moving the player. Turn the
+ * platforms after the room's camera samples the resulting foot. */
+void bfm_village_motion_mine_orbits_begin_field(BfmVillageMotion *motion, struct BfmMine3047Orbits *orbits);
+/* Use this in place of begin_field once per running room field when a scripted
+ * action or a hurt recipient can run before ordinary movement. */
+void bfm_village_motion_mine_orbits_begin_view(BfmVillageMotion *motion, struct BfmMine3047Orbits *orbits, int pad_yaw);
+/* The chamber owns its chest. Its active case and lid can support the foot
+ * or its shadow, independently of the moving platforms. */
+struct BfmMisteriaChest;
+void bfm_village_motion_mine_orbit_chest(BfmVillageMotion *motion, const struct BfmMisteriaChest *chest);
+int bfm_village_motion_mine_orbits_turn(BfmVillageMotion *motion);
+int bfm_village_motion_step_mine_orbit(BfmVillageMotion *motion, BfmFieldInput input,
+    int camera_yaw, const BfmSaveRecord *live, struct BfmGameplayRun *run);
 void bfm_village_motion_mine_shaft_lake_exit(BfmVillageMotion *motion, int enabled);
 struct BfmVillageMineLakeFields;
 /* Borrow crystal shapes from the last completed actor turn for the player sweep. */
@@ -114,12 +132,33 @@ int bfm_village_motion_mine_orb(const BfmVillageMotion *motion, unsigned orb,
 struct BfmVillageMineProps;
 void bfm_village_motion_mine_props(BfmVillageMotion *motion, const struct BfmVillageMineProps *props,
                                    unsigned actor_tick);
+/* After the chamber's regular actor pass, raw_foot receives the carried foot
+ * even if ordinary monster acquisition is masked. The returned target is the
+ * player actor's last published acquisition point, or NULL while masked. */
+const int16_t *bfm_village_motion_mine_orbit_target(const BfmVillageMotion *motion, int16_t raw_foot[3]);
+/* Script input can be installed or released between the player's status
+ * check and target publication. Defeated players also skip tired stance. */
+typedef enum {
+    BFM_MINE_ORBIT_TARGET_ORDINARY,
+    BFM_MINE_ORBIT_TARGET_SCRIPT_START,
+    BFM_MINE_ORBIT_TARGET_SCRIPT_HELD,
+    BFM_MINE_ORBIT_TARGET_SCRIPT_RELEASE,
+    BFM_MINE_ORBIT_TARGET_DEFEATED
+} BfmMineOrbitTargetPhase;
+/* The normal movement step publishes automatically. A separately serviced
+ * player field supplies the actual action phase and reveal bit. Pausing the
+ * player retains its last publication. An active decoy can replace its aim. */
+void bfm_village_motion_mine_orbit_publish_target(BfmVillageMotion *motion, const BfmSaveRecord *live,
+    BfmMineOrbitTargetPhase phase, int action_reveals, const int16_t decoy[3]);
+/* The previous ordinary action before any new pad or posted hit is consumed. */
+unsigned bfm_village_motion_mine_orbit_action(const BfmVillageMotion *motion);
 /* The grounded lake blade receives the standing or walking action slot. */
 unsigned bfm_village_motion_mine_blade_slot(const BfmVillageMotion *motion);
 int bfm_village_motion_mine_blade_hold(BfmVillageMotion *motion, int finishing, int redirect_yaw);
 int bfm_village_motion_step_mine_lake_field(BfmVillageMotion *motion, BfmFieldInput input,
     int camera_yaw, const BfmSaveRecord *live, struct BfmGameplayRun *run);
 const BfmShaftBladeFrame *bfm_village_motion_mine_shaft_blade(const BfmVillageMotion *motion);
+int bfm_village_motion_mine_rest(BfmVillageMotion *motion, BfmFieldRest *rest);
 /* The western walkway tests actual support for the stationary pose and strafe. */
 int bfm_village_motion_switchback_stance(BfmVillageMotion *m, unsigned facing, unsigned stride_yaw,
     int moving, int tired, int *supported);
@@ -293,6 +332,8 @@ typedef struct {
  * changes neither support edge. */
 int bfm_village_motion_woods_reaction(BfmVillageMotion *motion, struct BfmWoodsLilies *lilies,
     BfmWoodsReactionMotion kind, int32_t dx_q16, int32_t dz_q16, BfmWoodsMotionContact *contact);
+int bfm_village_motion_mine_orbit_recoil(BfmVillageMotion *motion, unsigned yaw,
+    int32_t dx_q16, int32_t dz_q16, BfmWoodsMotionContact *contact);
 /* Carry the planted hero with the platform and classify the support beneath a
  * grounded sword cut. A missing or steep support selects fall or slide at once.
  * The finishing field returns to ordinary stance without another support test. */
@@ -300,6 +341,8 @@ int bfm_village_motion_woods_cut(BfmVillageMotion *motion, struct BfmWoodsLilies
                                 unsigned cancel_countdown, int finishing, int *supported);
 int bfm_village_motion_ability_pose(BfmVillageMotion *motion, unsigned face_slot, int finished);
 int bfm_village_motion_combat_face(BfmVillageMotion *motion, unsigned slot);
+int bfm_village_motion_mine_orbit_start_hurt_face(BfmVillageMotion *motion, unsigned slot);
+int bfm_village_motion_combat_face_after_step(BfmVillageMotion *motion, unsigned slot);
 /* On a surviving ordinary hurt, select idle or the first fall pose at the
  * current root. The next ordinary field samples input and integrates gravity. */
 int bfm_village_motion_woods_recover(BfmVillageMotion *motion, int resume_fall);

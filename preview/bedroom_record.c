@@ -175,7 +175,8 @@ static int supported_field_member(const MusashiDiscMedia *disc, uint32_t target,
     case 0x02003043: case 0x00013043: member = 107; resource = 285; group = 3; break;
     case 0x00003045: case 0x00013045: case 0x00ff3045: member = 109; resource = 287; group = 3; break;
     case 0x00003044: case 0x00013044: member = 108; resource = 286; group = 3; break;
-    case 0x00003046: member = 110; resource = 288; group = 3; break;
+    case 0x00003046: case 0x00013046: member = 110; resource = 288; group = 3; break;
+    case 0x00003047: member = 111; resource = 289; group = 3; break;
     case 0x000f1052:
     case 0x000a1052: member = 124; resource = 302; group = 3; break;
     case 0x00031010: case 0x00041010: case 0x00051010: case 0x00061010:

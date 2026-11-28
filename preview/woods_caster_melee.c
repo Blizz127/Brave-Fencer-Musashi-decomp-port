@@ -151,6 +151,23 @@ BfmWoodsCasterMelee *bfm_mine_lake_melee_open(const MusashiDiscMedia *disc,
                           UINT32_C(0x80183c2c), UINT32_C(0x80183dd0));
 }
 
+BfmWoodsCasterMelee *bfm_mine_corridor_melee_open(const MusashiDiscMedia *disc,
+    const uint8_t *scene, size_t scene_bytes, const uint8_t *main, size_t main_bytes)
+{
+    return ordinary_melee(disc, scene, scene_bytes, main, main_bytes,
+                          UINT32_C(0x80182b60), UINT32_C(0x80182d04));
+}
+
+BfmWoodsCasterMelee *bfm_misteria_melee_open(const MusashiDiscMedia *disc,
+    const uint8_t *scene, size_t scene_bytes, const uint8_t *main, size_t main_bytes)
+{
+    const size_t binding = UINT32_C(0x801848d4) - UINT32_C(0x80128158);
+    if (!scene || scene_bytes < binding + 4 || u32le(scene + binding) != UINT32_C(0x80188ba8))
+        return NULL;
+    return ordinary_melee(disc, scene, scene_bytes, main, main_bytes,
+                          UINT32_C(0x801867e0), UINT32_C(0x80186984));
+}
+
 BfmWoodsCasterMelee *bfm_woods_twinpeak_melee_open(const MusashiDiscMedia *disc,
     const uint8_t *scene, size_t scene_bytes, const uint8_t *main, size_t main_bytes)
 {
