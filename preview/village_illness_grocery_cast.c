@@ -356,7 +356,7 @@ int bfm_village_illness_grocery_cast_step(BfmVillageIllnessGroceryCast *cast,
 
 int bfm_village_illness_grocery_cast_ready(const BfmVillageIllnessGroceryCast *cast, unsigned story)
 {
-    return cast && story >= 200 && story < 230 && cast->people[MAYOR].duty == AT_GROCERY &&
+    return cast && story >= 200 && story < 300 && cast->people[MAYOR].duty == AT_GROCERY &&
            (story >= 210 || cast->people[HOTELO].duty == AT_GROCERY);
 }
 

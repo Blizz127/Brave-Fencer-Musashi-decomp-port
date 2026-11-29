@@ -30,6 +30,8 @@ typedef struct {
 BfmVillageGrocery *bfm_village_grocery_open(const uint8_t *scene, size_t bytes);
 void bfm_village_grocery_free(BfmVillageGrocery *grocery);
 int bfm_village_grocery_active(const BfmVillageGrocery *grocery);
+/* Deliver a selected answer when the grocery window finishes closing. */
+void bfm_village_grocery_answer(BfmVillageGrocery *grocery, unsigned answer);
 /* Signal once the street camera has completed its requested return. */
 void bfm_village_grocery_camera_restored(BfmVillageGrocery *grocery);
 

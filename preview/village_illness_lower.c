@@ -449,6 +449,7 @@ int bfm_village_illness_lower_step(BfmVillageIllnessLower *street, BfmGameplayRu
         }
         if (page->events & BFM_FOREST_MESSAGE_CLOSED) {
             street->closed_answer = page->choices ? page->answer : 0;
+            if (street->closed_answer) bfm_village_grocery_answer(street->grocery, street->closed_answer);
             bfm_forest_message_free(prior);
             street->window = NULL;
             street->closed = 1;

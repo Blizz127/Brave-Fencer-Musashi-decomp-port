@@ -22,7 +22,7 @@ struct BfmVillageGrocery {
     size_t bytes;
     BfmBedroomTravel *travel;
     uint32_t cursor, return_to;
-    unsigned state, wait, page, resident_face;
+    unsigned state, wait, page, answer, resident_face;
     int camera_restored;
     int hero_x, hero_right, resident_x, resident_right;
     HeroOrder orders[4];
@@ -43,7 +43,7 @@ BfmVillageGrocery *bfm_village_grocery_open(const uint8_t *scene, size_t bytes)
     g->scene = scene;
     g->bytes = bytes;
     const uint8_t *root = mounted(g,ROOM,0xcc);
-    g->scripts = mounted(g,UINT32_C(0x8018effc),12);
+    g->scripts = mounted(g,UINT32_C(0x8018effc),7 * sizeof(uint32_t));
     g->station = mounted(g,UINT32_C(0x8018e960),8);
     if (root && g->scripts && g->station) {
         const uint32_t first = u32le(root+0xb4), end = u32le(root+0xb8);
@@ -140,13 +140,13 @@ static int project_x(const BfmBedroomView *view, const int16_t xyz[3])
 static int open_page(BfmVillageGrocery *g, unsigned op, uint32_t address,
     BfmSaveRecord *save, BfmVillageGroceryFrame *frame)
 {
-    const uint32_t text_start = UINT32_C(0x801908b0), text_end = UINT32_C(0x8019117c);
+    const uint32_t text_start = UINT32_C(0x801908b0), text_end = UINT32_C(0x801919c4);
     if (address < text_start || address >= text_end) return 0;
     size_t capacity = text_end-address;
     const uint8_t *page = mounted(g,address,capacity);
-    if (!page || page[0] != 5) return 0;
-    /* The text records in this street use nonzero formatting operands. */
-    const uint8_t *end = memchr(page,0,capacity);
+    if (!page || capacity < 5 || page[0] != 5 || page[1] != 2) return 0;
+    /* The handover notice has a zero portrait in its four-byte style header. */
+    const uint8_t *end = memchr(page+4,0,capacity-4);
     if (!end) return 0;
     frame->opened = bfm_field_message_borrow_flags(page,(size_t)(end-page)+1,save->flags);
     if (!frame->opened) return 0;
@@ -182,6 +182,46 @@ static int resident_callback(uint32_t callback, BfmSaveRecord *save, BfmGameplay
     return 1;
 }
 
+void bfm_village_grocery_answer(BfmVillageGrocery *g, unsigned answer)
+{
+    if (g && g->state == RUNNING && g->page && (answer == 1 || answer == 2))
+        g->answer = answer;
+}
+
+static unsigned conversation(const BfmSaveRecord *save, unsigned story)
+{
+    if (story < 210) return 0;
+    if (story < 230) return 1;
+    if (story < 240) return 2;
+    if (story == 250) return 6;
+    return (save->flags[247/8] & (1u << (247%8))) ? 3 : 4;
+}
+
+static void answer_mayor(BfmVillageGrocery *g, BfmSaveRecord *save, BfmGameplayRun *run)
+{
+    /* Both answers deliver the first Misteria item. Its acquisition date and
+     * every other slot survive, including when the Mayor repeats the question. */
+    for (unsigned slot = 47; slot < 59; ++slot) {
+        if (save->variables[slot] == 86) {
+            save->variables[slot] = 0;
+            if (run) run->banks.variables[slot] = 0;
+            break;
+        }
+    }
+    for (unsigned answer = 1; answer <= 2; ++answer) {
+        unsigned flag = 246 + answer;
+        uint8_t mask = (uint8_t)(1u << (flag%8));
+        save->flags[flag/8] = (save->flags[flag/8] & ~mask) | (g->answer == answer ? mask : 0);
+        if (run) run->story_flags[flag/8] = (run->story_flags[flag/8] & ~mask) |
+                                             (g->answer == answer ? mask : 0);
+    }
+    memset(save->progress+8,0,4);
+    save->progress[8] = 240;
+    if (run && run->has_player) memcpy(run->player.record+8,save->progress+8,4);
+    g->cursor = g->answer == 1 ? UINT32_C(0x8018ee04) : UINT32_C(0x8018ee2c);
+    g->answer = 0;
+}
+
 BfmVillageGroceryResult bfm_village_grocery_step(BfmVillageGrocery *g,
     BfmVillageMotion *motion, const BfmBedroomView *view, int square, int cast_ready,
     int page_closed, BfmSaveRecord *save, BfmGameplayRun *run, BfmVillageGroceryFrame *frame)
@@ -194,14 +234,14 @@ BfmVillageGroceryResult bfm_village_grocery_step(BfmVillageGrocery *g,
         unsigned story = u32le(save->progress+8);
         const int16_t *xyz = player->root.xyz;
         if (!square || !cast_ready || !player->controlled || (player->events & BFM_VILLAGE_TRANSFER) ||
-            story < 200 || story >= 230 || xyz[0] < 560 || xyz[0] > 880 ||
+            story < 200 || story >= 300 || xyz[0] < 560 || xyz[0] > 880 ||
             xyz[2] < 368 || xyz[2] > 560) return BFM_GROCERY_FREE;
         g->travel = bfm_bedroom_travel_from_root(g->scene,g->bytes,ROOM,&player->root);
         if (!g->travel) return BFM_GROCERY_ERROR;
         g->state = RUNNING;
         /* Square was sampled by the player before the Mayor's actor pass.
          * Start the shot, queue the walk and arm the timer on this field. */
-        g->cursor = u32le(g->scripts + (story >= 210 ? 4 : 0));
+        g->cursor = u32le(g->scripts + 4*conversation(save,story));
     } else if (!move_hero(g,motion,view)) {
         return BFM_GROCERY_ERROR;
     }
@@ -215,6 +255,7 @@ BfmVillageGroceryResult bfm_village_grocery_step(BfmVillageGrocery *g,
         return BFM_GROCERY_RELEASED;
     }
     if (g->page && !page_closed) return BFM_GROCERY_LOCKED;
+    if (g->answer) answer_mayor(g,save,run);
     g->page = 0;
     if (g->wait && --g->wait) return BFM_GROCERY_LOCKED;
 

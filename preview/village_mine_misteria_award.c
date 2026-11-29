@@ -10,7 +10,7 @@
 
 enum PickupPhase {
     IDLE, QUEUE_TURN, FACE_FLOWER, QUEUE_PICKUP, CHECK_BAG, WAIT_BAG, CHECK_APPROACH, FACE_CAMERA,
-    SHOW_FLOWER, LOWER_FLOWER, RESTORE_HEADING, FAREWELL, END_SCRIPT
+    SHOW_FLOWER, LOWER_FLOWER, RESTORE_HEADING, OPEN_FAREWELL, FAREWELL, END_SCRIPT
 };
 
 struct BfmMineMisteriaAward {
@@ -18,6 +18,8 @@ struct BfmMineMisteriaAward {
     size_t length[4];
     int16_t flower[3];
     unsigned item, heading;
+    int mandatory, present_flower;
+    unsigned hold_fields;
     enum PickupPhase phase;
     BfmMisteriaInteraction interaction;
     int body_ended;
@@ -39,25 +41,38 @@ BfmMineMisteriaAward *bfm_mine_misteria_award_open(const uint8_t *scene, size_t 
     if (!flower || u16le(flower+6) != 398 || !bloom || !closed ||
         u32le(bloom+16) != 59 || u32le(bloom+48) != 1 || u32le(closed+8) != 1) return NULL;
     const uint8_t *item = mounted(scene, bytes, u32le(bloom+20), 28);
-    if (!item || u32le(item) != 0x8000 || u32le(item+4) != 86 ||
-        u32le(item+8) != 398 || u32le(item+12) || u32le(item+16) || u32le(item+20)) return NULL;
+    if (!item) return NULL;
+    unsigned presentation = u16le(item);
+    int reward = s16le(item+4);
+    /* This room uses the overhead presentation with no walk to a pickup point. */
+    enum { LAST_BAG_ITEM = 110 };
+    if ((presentation & 255u) != 0 || s16le(item+22) != 0 ||
+        reward <= 0 || reward > LAST_BAG_ITEM) return NULL;
 
     /* Each complete text stream ends before the following mounted page. Its
      * voice and portrait commands can contain zero-valued operands. */
     uint32_t notice = u32le(item+24), farewell = u32le(bloom+52), wait = u32le(closed+12);
     uint32_t end = UINT32_C(0x80188d78);
-    if (notice >= farewell || farewell >= wait || wait >= end || !mounted(scene, bytes, notice, end-notice))
+    if (farewell >= wait || wait >= end || !mounted(scene, bytes, farewell, end-farewell))
+        return NULL;
+    if (notice && (notice >= farewell || !mounted(scene, bytes, notice, farewell-notice)))
         return NULL;
     BfmMineMisteriaAward *a = calloc(1, sizeof *a);
     if (!a) return NULL;
-    a->page[BFM_MISTERIA_FOUND] = mounted(scene, bytes, notice, farewell-notice);
-    a->length[BFM_MISTERIA_FOUND] = farewell-notice;
+    if (notice) {
+        a->page[BFM_MISTERIA_FOUND] = mounted(scene, bytes, notice, farewell-notice);
+        a->length[BFM_MISTERIA_FOUND] = farewell-notice;
+    }
     a->page[BFM_MISTERIA_MAYOR] = mounted(scene, bytes, farewell, wait-farewell);
     a->length[BFM_MISTERIA_MAYOR] = wait-farewell;
     a->page[BFM_MISTERIA_NOT_BLOSSOMED] = mounted(scene, bytes, wait, end-wait);
     a->length[BFM_MISTERIA_NOT_BLOSSOMED] = end-wait;
     for (unsigned i = 0; i < 3; ++i) a->flower[i] = s16le(flower+2*i);
-    a->item = u32le(item+4);
+    a->item = (unsigned)reward;
+    a->mandatory = (presentation & 0x8000u) != 0;
+    uint32_t actor_class = u32le(item+8);
+    a->present_flower = actor_class && actor_class == u16le(flower+6) &&
+                        s16le(item+12) == s16le(flower+8);
     return a;
 }
 
@@ -151,8 +166,10 @@ int bfm_mine_misteria_award_step(BfmMineMisteriaAward *a, BfmVillageMotion *moti
         break;
     case CHECK_BAG:
         if (bfm_save_inventory_space(save) < 0) {
-            frame->request_inventory = 1;
-            a->phase = WAIT_BAG;
+            if (a->mandatory) {
+                frame->request_inventory = 1;
+                a->phase = WAIT_BAG;
+            } else a->phase = OPEN_FAREWELL;
         } else a->phase = CHECK_APPROACH;
         break;
     case WAIT_BAG:
@@ -171,7 +188,8 @@ int bfm_mine_misteria_award_step(BfmMineMisteriaAward *a, BfmVillageMotion *moti
     case FACE_CAMERA:
         if (turn_to(&root, (int16_t)view->eye[0], (int16_t)view->eye[2])) {
             frame->sound = 2115;
-            frame->page = BFM_MISTERIA_FOUND;
+            if (a->page[BFM_MISTERIA_FOUND]) frame->page = BFM_MISTERIA_FOUND;
+            a->hold_fields = 33;
             body = raise;
             a->phase = SHOW_FLOWER;
         }
@@ -179,8 +197,11 @@ int bfm_mine_misteria_award_step(BfmMineMisteriaAward *a, BfmVillageMotion *moti
     case SHOW_FLOWER:
         /* The carried actor samples the raised pose before today's body
          * update. The last such sample is on the notice's closing field. */
-        if (!carry(player,save,frame->carried_xyz)) return 0;
-        frame->attach = 1;
+        if (a->present_flower) {
+            if (!carry(player,save,frame->carried_xyz)) return 0;
+            frame->attach = 1;
+        }
+        if (!a->page[BFM_MISTERIA_FOUND]) page_closed = --a->hold_fields == 0;
         body = page_closed ? lower : raise;
         if (page_closed) a->phase = LOWER_FLOWER;
         break;
@@ -194,10 +215,11 @@ int bfm_mine_misteria_award_step(BfmMineMisteriaAward *a, BfmVillageMotion *moti
         break;
     case RESTORE_HEADING:
         body = lower;
-        if (bfm_twinpeak_turn(&root,a->heading)) {
-            a->phase = FAREWELL;
-            frame->page = BFM_MISTERIA_MAYOR;
-        }
+        if (!bfm_twinpeak_turn(&root,a->heading)) break;
+        /* fall through */
+    case OPEN_FAREWELL:
+        a->phase = FAREWELL;
+        frame->page = BFM_MISTERIA_MAYOR;
         break;
     case FAREWELL:
         if (page_closed) a->phase = END_SCRIPT;
